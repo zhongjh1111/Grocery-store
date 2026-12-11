@@ -21,6 +21,9 @@ struct PXVRMemberView: View {
     @ObservedObject var controller: WebController
 
     @State private var email = PXVRKeychain.load().email
+    private var displayEmail: String {
+        controller.memberEmail.isEmpty ? email : controller.memberEmail
+    }
     @State private var showNote = true
     @State private var showLogin = false
     @State private var didLoad = false
@@ -94,7 +97,7 @@ struct PXVRMemberView: View {
                 Spacer()
                 HStack {
                     Spacer()
-                    Text(controller.isLoggedIn ? email : "未登录帐号")
+                    Text(controller.isLoggedIn ? displayEmail : "未登录帐号")
                         .font(.system(size: 13))
                         .foregroundColor(.white)
                         .lineLimit(1)
@@ -270,6 +273,8 @@ struct PXVRMemberView: View {
             HStack {
                 Text("设备管理").font(.system(size: 16)).foregroundColor(.black)
                 Spacer()
+                Button("启用设备") { controller.enableDevice() }
+                    .font(.system(size: 12)).foregroundColor(buttonBlue)
                 Button("刷新") { controller.loadDevices() }
                     .font(.system(size: 12)).foregroundColor(buttonBlue)
             }
@@ -285,10 +290,15 @@ struct PXVRMemberView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(deviceName(dev)).font(.system(size: 13))
-                            Text(deviceTime(dev)).font(.system(size: 11)).foregroundColor(.secondary)
+                            HStack(spacing: 4) {
+                                Text(deviceState(dev))
+                                    .font(.system(size: 10))
+                                    .foregroundColor(deviceOnline(dev) ? green : .secondary)
+                                Text(deviceTime(dev)).font(.system(size: 11)).foregroundColor(.secondary)
+                            }
                         }
                         Spacer()
-                        Button("操作") { controller.operateDevice(idx) }
+                        Button(deviceOnline(dev) ? "下线" : "移除") { controller.operateDevice(idx) }
                             .font(.system(size: 11))
                             .foregroundColor(buttonBlue)
                     }
@@ -303,6 +313,14 @@ struct PXVRMemberView: View {
         .background(Color.white)
         .cornerRadius(6)
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(hex: 0xE8E8E8), lineWidth: 0.8))
+    }
+
+    private func deviceOnline(_ d: [String: Any]) -> Bool {
+        (d["cd"] as? Int) == 0
+    }
+
+    private func deviceState(_ d: [String: Any]) -> String {
+        deviceOnline(d) ? "● 在线" : "未上线"
     }
 
     private func deviceName(_ d: [String: Any]) -> String {

@@ -31,6 +31,9 @@ final class WebController: NSObject, ObservableObject {
     }
     /// 大会员到期时间（来自配置 m_x）
     @Published var premiumExpire: String = ""
+    /// 登录成功后置 true，RootView 观察它打开会员页（原版登录后进 PremiumActivity）
+    @Published var justLoggedIn = false
+
     /// 会员状态（来自配置 m_s）
     @Published var premiumState: Int = 0
     /// 设备列表（/um a=o）
@@ -43,6 +46,11 @@ final class WebController: NSObject, ObservableObject {
     /// 登录状态持久化（原版也存在本地，重启后仍是已登录）
     @Published var isLoggedIn: Bool = UserDefaults.standard.bool(forKey: "pxvr.loggedIn") {
         didSet { UserDefaults.standard.set(isLoggedIn, forKey: "pxvr.loggedIn") }
+    }
+
+    /// 登录邮箱（原版 m_e，登录成功后写入，会员页显示用）
+    @Published var memberEmail: String = UserDefaults.standard.string(forKey: "pxvr.m_e") ?? "" {
+        didSet { UserDefaults.standard.set(memberEmail, forKey: "pxvr.m_e") }
     }
 
     /// 最近一次请求的真实地址（webView.url 是代理地址，不能复用）
@@ -256,6 +264,16 @@ final class WebController: NSObject, ObservableObject {
         }
     }
 
+    /// 启用当前设备：原版 /um {a:"b"}（登录后把本机上线，真正加入账号）
+    func enableDevice() {
+        guard let base = activeServer else { return }
+        Task {
+            let r = await PXVRNetwork.shared.call("um", params: [("a", "b")], baseURL: base)
+            await MainActor.run { self.append("[device] 启用设备: \(String(describing: r))") }
+            self.loadDevices()
+        }
+    }
+
     /// 对某台设备下手：原版 /um {a:"k", i:N}
     func operateDevice(_ index: Int) {
         guard let base = activeServer else { return }
@@ -292,10 +310,11 @@ final class WebController: NSObject, ObservableObject {
     }
 
     /// 注册：原版 /um {a:"r", m, p, ic}
-    func register(email: String, password: String, invite: String) {
+    func register(email: String, invite: String) {
         guard let base = activeServer else { return }
         Task {
-            var p: [(String, String)] = [("a", "r"), ("m", email), ("p", password)]
+            // 原版注册 a=r 只传 m + ic，不传密码（密码由服务端发到邮箱）
+            var p: [(String, String)] = [("a", "r"), ("m", email)]
             if !invite.isEmpty { p.append(("ic", invite)) }
             let r = await PXVRNetwork.shared.call("um", params: p, baseURL: base)
             await MainActor.run { self.append("[login] 注册: \(String(describing: r))") }
@@ -368,7 +387,13 @@ final class WebController: NSObject, ObservableObject {
             }
             await MainActor.run {
                 self.append(alreadyIn ? "[login] 该设备已有会话（已登录）" : "[login] 登录成功")
+                // 抄原版 LoginActivity case 8：m_s=2 / dlogout=false / m_e=邮箱
+                UserDefaults.standard.set("2", forKey: "pxvr.m_s")
+                UserDefaults.standard.set(false, forKey: "pxvr.dlogout")
+                self.memberEmail = email
+                self.premiumState = 2
                 self.isLoggedIn = true
+                self.justLoggedIn = true
             }
             // 登录后再拉一次 /xc：完整配置（含 pixiv 全部主机 + ralt）只有登录后才下发。
             // await 必须在 MainActor.run 之外，否则闭包是同步的，编译不过。
@@ -379,6 +404,8 @@ final class WebController: NSObject, ObservableObject {
                     self.append("[proxy] 登录后配置刷新：\(cfg.count) 字段，ph=\(cfg["ph"] ?? "?")，ralt=\(cfg["ralt"] ?? "?")")
                     // 配置到位后重开当前页面，之前 502 的那次会重试成功
                     self.load(self.lastRequested.isEmpty ? "https://www.pixiv.net" : self.lastRequested)
+                    // 登录后把本机上线，真正加入账号（原版在设备管理里手动点，这里顺手做掉）
+                    self.enableDevice()
                 }
             }
         }
@@ -386,9 +413,10 @@ final class WebController: NSObject, ObservableObject {
 
     /// 退出登录（原版：退出后清本地账号状态，不影响会员时长）
     func logout() {
+        // 原版登出只清 m_e（邮箱），设备 key 与会员时长都保留
         isLoggedIn = false
+        memberEmail = ""
         PXVRKeychain.clear()
-        PXVRNetwork.clearStoredKey()
         append("[login] 已退出登录")
     }
 

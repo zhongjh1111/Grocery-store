@@ -133,6 +133,12 @@ struct RootView: View {
                     .padding(.top, 44)
             }
         }
+        .onChange(of: controller.justLoggedIn) { v in
+            if v {
+                controller.justLoggedIn = false
+                activeSheet = .member
+            }
+        }
         .onChange(of: controller.notices.count) { count in
             if count > 0, !hasShownNotices {
                 hasShownNotices = true
