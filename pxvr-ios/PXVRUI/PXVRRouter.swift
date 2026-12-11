@@ -41,14 +41,14 @@ final class PXVRRouter {
         }
     }
 
-    /// ph 表：精确主机 → 主路由（#cf 不写入 = 直连）
-    private(set) var exact: [String: Route] = [:]
+    /// ph 表：精确主机 → 主路由（#cf 不写入 = 直连）。值是「整组节点」，主次分明。
+    private(set) var exact: [String: [Route]] = [:]
     /// ph 表：正则主机 → 主路由
-    private(set) var patterns: [(NSRegularExpression, Route)] = []
-    /// sg 表：组名 → 节点
-    private(set) var groups: [String: Route] = [:]
-    /// ralt 表：主机 → 备路由
-    private(set) var fallback: [String: Route] = [:]
+    private(set) var patterns: [(NSRegularExpression, [Route])] = []
+    /// sg 表：组名 → 全部节点（原版会轮询组内所有节点，我们以前只取第一个，是丢节点 bug）
+    private(set) var groups: [String: [Route]] = [:]
+    /// ralt 表：主机 → 备路由（整组节点）
+    private(set) var fallback: [String: [Route]] = [:]
 
     /// 失败记录：地址 → 失败时间。失败的节点在冷却期内排到最后，
     /// 避免每个请求都先撞一次 302 再回退（实测会让页面明显发钝）。
@@ -80,15 +80,17 @@ final class PXVRRouter {
         exact.removeAll(); patterns.removeAll(); groups.removeAll(); fallback.removeAll()
         injections.removeAll(); hostRewrites.removeAll(); blocked.removeAll()
 
-        // ① sg* 节点组
+        // ① sg* 节点组：每个组里可能有多个节点，全部保留
         if let n = intValue(config["sg"]) {
             for i in 0..<n {
                 guard let line = config["sg\(i)"] as? String else { continue }
                 let parts = line.split(separator: " ").map(String.init)
                 guard parts.count >= 2, parts[0].hasPrefix("#") else { continue }
-                if let r = Self.parseEndpoint(parts[1]) {
-                    groups[parts[0]] = r
+                var list: [Route] = []
+                for endpoint in parts[1...] {
+                    if let r = Self.parseEndpoint(endpoint) { list.append(r) }
                 }
+                if !list.isEmpty { groups[parts[0]] = list }
             }
         }
 
@@ -100,9 +102,8 @@ final class PXVRRouter {
                 guard parts.count >= 3 else { continue }
                 let host = parts[1]
                 let mode = parts[2]
-                if let r = groups[mode] ?? Self.parseEndpoint(mode) {
-                    fallback[host] = r
-                }
+                let routes = groups[mode] ?? (Self.parseEndpoint(mode).map { [$0] } ?? [])
+                if !routes.isEmpty { fallback[host] = routes }
             }
         }
 
@@ -150,20 +151,20 @@ final class PXVRRouter {
                 // "#cf" = 首选直连，不设主路由（失败时由 ralt 兜底）
                 if endpoint == "#cf" { continue }
 
-                let route: Route?
+                let routes: [Route]
                 if endpoint.hasPrefix("#") {
-                    route = groups[endpoint]
+                    routes = groups[endpoint] ?? []
                 } else {
-                    route = Self.parseEndpoint(endpoint)
+                    routes = Self.parseEndpoint(endpoint).map { [$0] } ?? []
                 }
-                guard let r = route else { continue }
+                guard !routes.isEmpty else { continue }
 
                 if host.hasPrefix("\\A") {
                     if let re = try? NSRegularExpression(pattern: host) {
-                        patterns.append((re, r))
+                        patterns.append((re, routes))
                     }
                 } else if mode == "none" {
-                    exact[host] = r
+                    exact[host] = routes
                 }
             }
         }
@@ -171,20 +172,20 @@ final class PXVRRouter {
         PXVRLogger.info("[proxy] 路由表：ph 精确 \(exact.count) / ph 正则 \(patterns.count) / 组 \(groups.count) / ralt \(fallback.count)")
     }
 
-    /// 主路由；nil 表示直连
-    func route(for host: String) -> Route? {
+    /// 主路由列表（整组节点）；空数组表示直连
+    func routeList(for host: String) -> [Route] {
         lock.lock(); defer { lock.unlock() }
         if let r = exact[host] { return r }
         let range = NSRange(location: 0, length: (host as NSString).length)
         for (re, r) in patterns where re.firstMatch(in: host, range: range) != nil {
             return r
         }
-        return nil
+        return []
     }
 
-    /// 备路由；nil 表示无备选
+    /// 备路由（取第一个）；nil 表示无备选
     func fallbackRoute(for host: String) -> Route? {
-        fallback[host]
+        fallback[host]?.first
     }
 
     /// 回退链：主路由 → ralt → #ht 组。
@@ -197,9 +198,12 @@ final class PXVRRouter {
             guard let r = r else { return }
             if !out.contains(where: { $0.address == r.address }) { out.append(r) }
         }
-        add(route(for: host))
-        add(fallback[host])
-        add(groups["#ht"])
+        func addAll(_ list: [Route]) {
+            for r in list { add(r) }
+        }
+        addAll(routeList(for: host))
+        addAll(fallback[host] ?? [])
+        addAll(groups["#ht"] ?? [])
         // 冷却中的排到最后（仍保留作兜底）
         return out.sorted { !isCoolingDown($0.address) && isCoolingDown($1.address) }
     }
@@ -248,7 +252,12 @@ final class PXVRRouter {
         guard !address.isEmpty, !auth.isEmpty else { return nil }
         guard let colon = auth.firstIndex(of: ":") else { return nil }
         let name = String(auth[auth.startIndex..<colon])
-        let value = String(auth[auth.index(after: colon)...])
+        var value = String(auth[auth.index(after: colon)...])
+        // 鉴权值后面跟的 `|latency/...` 是节点健康度，不是鉴权的一部分，必须剥掉。
+        // 否则会把 `X-pxb: token,ts,sig|21/2/3/...` 整个当鉴权头发给节点。
+        if let bar = value.firstIndex(of: "|") {
+            value = String(value[value.startIndex..<bar])
+        }
         guard !name.isEmpty, !value.isEmpty else { return nil }
         return Route(address: address, headerName: name, headerValue: value)
     }

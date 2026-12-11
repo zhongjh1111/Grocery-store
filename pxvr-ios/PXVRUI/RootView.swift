@@ -133,6 +133,9 @@ struct RootView: View {
                     .padding(.top, 44)
             }
         }
+        // 原生 UI 固定浅色（原版原生界面恒为浅色，夜间模式只作用于网页内容）。
+        // 否则系统深色模式下 .secondary 会变成浅灰，落在白色卡片上几乎看不见。
+        .preferredColorScheme(.light)
         .onChange(of: controller.justLoggedIn) { v in
             if v {
                 controller.justLoggedIn = false
