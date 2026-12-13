@@ -32,7 +32,8 @@ enum PXVRRawHTTP {
                         method: String,
                         path: String,
                         headers: [String: String],
-                        body: Data?) async throws -> Response {
+                        body: Data?,
+                        sni: String? = nil) async throws -> Response {
 
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, _, complete in
@@ -41,6 +42,13 @@ enum PXVRRawHTTP {
 
         // 关键：只宣告 http/1.1，避免被协商成 h2
         sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
+
+        // 域名前置：SNI 用目标站点（www.pixiv.net），而不是节点 IP。
+        // 原版走自定义 DNS 把域名解析到节点 IP，TLS SNI 仍是域名，节点靠它路由。
+        // 我们之前没设 SNI → 默认发节点 IP → 节点认不出目标站，挂起不响应。
+        if let sni = sni, !sni.isEmpty {
+            sni.withCString { sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, $0) }
+        }
 
         let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
         params.allowLocalEndpointReuse = true
@@ -55,7 +63,7 @@ enum PXVRRawHTTP {
         // 看门狗：节点可能接受连接却永不返回（实测 38.59.245.72 会这样），
         // 没有超时整个页面就卡死在等数据上。到点直接取消连接，交给上一层换节点。
         let watchdog = DispatchWorkItem { conn.cancel() }
-        queue.asyncAfter(deadline: .now() + 8, execute: watchdog)
+        queue.asyncAfter(deadline: .now() + 20, execute: watchdog)
         defer { watchdog.cancel() }
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in

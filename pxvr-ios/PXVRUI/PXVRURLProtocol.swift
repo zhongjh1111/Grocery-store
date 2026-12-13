@@ -139,7 +139,8 @@ final class PXVRURLProtocol: URLProtocol {
                 do {
                     let r = try await PXVRRawHTTP.request(
                         host: route.host, port: UInt16(route.port),
-                        method: method, path: path, headers: h, body: body)
+                        method: method, path: path, headers: h, body: body,
+                        sni: host)
                     PXVRLogger.info("[hook] \(host) → \(route.address) \(r.status) \(r.body.count)B")
                     resp = r
                     break

@@ -224,7 +224,8 @@ final class PXVRProxyServer {
                 let resp = try await PXVRRawHTTP.request(
                     host: r.host, port: UInt16(r.port), method: method, path: path,
                     headers: hdrs,
-                    body: (method == "GET" || method == "HEAD") ? nil : body)
+                    body: (method == "GET" || method == "HEAD") ? nil : body,
+                    sni: host)
 
                 let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
                 PXVRLogger.info("[proxy] ← \(resp.status)  \(resp.body.count) 字节  \(host)\(path.prefix(30))  \(ms)ms")
