@@ -221,11 +221,10 @@ final class PXVRProxyServer {
         let startedAt = Date()
         Task {
             do {
-                let resp = try await PXVRRawHTTP.request(
-                    host: r.host, port: UInt16(r.port), method: method, path: path,
+                let resp = try await PXVRRawHTTP.requestH2(
+                    host: host, method: method, path: path,
                     headers: hdrs,
-                    body: (method == "GET" || method == "HEAD") ? nil : body,
-                    sni: host)
+                    body: (method == "GET" || method == "HEAD") ? nil : body)
 
                 let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
                 PXVRLogger.info("[proxy] ← \(resp.status)  \(resp.body.count) 字节  \(host)\(path.prefix(30))  \(ms)ms")
