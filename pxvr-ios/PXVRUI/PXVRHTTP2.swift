@@ -13,7 +13,6 @@
 
 import Foundation
 import Network
-import CFNetwork
 
 /// 本地 CONNECT 隧道：只把连接导到路由表选出的节点，对别的程序不开放。
 final class PXVRConnectTunnel {
@@ -162,13 +161,14 @@ extension PXVRRawHTTP {
 
         let p = Int(tunnel.port)
         let cfg = URLSessionConfiguration.ephemeral
+        // iOS 上 kCFNetworkProxies* 常量不可用，connectionProxyDictionary 用字符串键
         cfg.connectionProxyDictionary = [
-            kCFNetworkProxiesHTTPEnable as String: 1,
-            kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPPort as String: p,
-            kCFNetworkProxiesHTTPSEnable as String: 1,
-            kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPSPort as String: p,
+            "HTTPEnable": 1,
+            "HTTPProxy": "127.0.0.1",
+            "HTTPPort": p,
+            "HTTPSEnable": 1,
+            "HTTPSProxy": "127.0.0.1",
+            "HTTPSPort": p,
         ]
         cfg.timeoutIntervalForRequest = timeout
         cfg.timeoutIntervalForResource = timeout + 5
