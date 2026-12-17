@@ -38,6 +38,14 @@ final class WebController: NSObject, ObservableObject {
     @Published var premiumState: Int = 0
     /// 设备列表（/um a=o）
     @Published var devices: [[String: Any]] = []
+    /// 设备统计（/um a=o 的 o/m）
+    @Published var deviceOnlineCount = 0
+    @Published var deviceMaxCount = 0
+    /// 本机是否在线：o 比列表里其他在线设备（cd >= 0）多出来的那台就是本机
+    @Published var currentDeviceOnline = false
+    /// 在线名额已满（需先强制下线旧设备）
+    @Published var deviceLimitReached = false
+    private var autoEnableAttempted = false
     /// 公告（/msg）
     @Published var notices: [[String: Any]] = []
     /// 购买记录（/pm）
@@ -239,26 +247,94 @@ final class WebController: NSObject, ObservableObject {
                 } else {
                     self.append("[net] 握手结束但没有下发主页面（mp/hp 为空）")
                 }
+                // 握手后向服务端校验账号会话与设备在线状态，本地标记不能单独当真
+                self.refreshAccountState(autoEnable: true)
             }
         }
     }
 
     // MARK: - 设备 / 公告 / 注册找回 / 购买记录
 
-    /// 设备列表：原版 /um {a:"o"}（devListRet）
+    /// 设备条目的 cd：-2 = 当前设备，>=0 = 已绑定设备（在线时可被强制下线），-1 = 未上线
+    static func deviceCD(_ d: [String: Any]) -> Int {
+        if let n = d["cd"] as? Int { return n }
+        if let n = d["cd"] as? NSNumber { return n.intValue }
+        if let s = d["cd"] as? String { return Int(s) ?? -1 }
+        return -1
+    }
+
+    private static func intValue(_ v: Any?) -> Int? {
+        if let n = v as? Int { return n }
+        if let n = v as? NSNumber { return n.intValue }
+        if let s = v as? String { return Int(s) }
+        return nil
+    }
+
+    @discardableResult
+    private func applyDeviceResponse(_ r: [String: Any]?) -> Bool {
+        guard let r = r else { return false }
+        let arr = (r["l"] as? [[String: Any]]) ?? (r["d"] as? [[String: Any]])
+        guard let arr = arr else {
+            // 返回里带 r != 0 说明服务端会话已失效；网络失败不在这里处理
+            if let code = Self.intValue(r["r"]), code != 0 {
+                let msg = (r["m"] as? String) ?? ""
+                append("[device] 会话校验失败 r=\(code) \(msg)")
+                isLoggedIn = false
+                memberEmail = ""
+                currentDeviceOnline = false
+                deviceLimitReached = false
+            } else {
+                append("[device] 响应: \(String(describing: r))")
+            }
+            return false
+        }
+
+        devices = arr
+        let online = Self.intValue(r["o"]) ?? 0
+        let max = Self.intValue(r["m"]) ?? 0
+        let otherOnline = arr.filter { Self.deviceCD($0) >= 0 }.count
+        deviceOnlineCount = online
+        deviceMaxCount = max
+        currentDeviceOnline = online > otherOnline
+        deviceLimitReached = !currentDeviceOnline && max > 0 && online >= max
+        append("[device] \(arr.count) 台，在线 \(online)/\(max)，本机\(currentDeviceOnline ? "在线" : "未上线")")
+        return true
+    }
+
+    /// 只刷新设备列表（下拉/操作后用）
     func loadDevices() {
         guard let base = activeServer else { return }
         Task {
             let r = await PXVRNetwork.shared.call("um", params: [("a", "o")], baseURL: base)
+            await MainActor.run { _ = self.applyDeviceResponse(r) }
+        }
+    }
+
+    /// 校验服务端会话 + 刷新设备状态；已登录但本机未上线且有名额时自动启用。
+    /// 对齐原版：会话绑在设备 key 上，本地 isLoggedIn 不能单独当真。
+    func refreshAccountState(autoEnable: Bool = true) {
+        guard let base = activeServer else { return }
+        guard isLoggedIn else { return }
+        Task {
+            let r = await PXVRNetwork.shared.call("um", params: [("a", "o")], baseURL: base)
             await MainActor.run {
-                if let arr = r?["l"] as? [[String: Any]] {
-                    self.devices = arr
-                    self.append("[device] \(arr.count) 台，在线 \(r?["o"] ?? "-")/\(r?["m"] ?? "-")")
-                } else if let arr = r?["d"] as? [[String: Any]] {
-                    self.devices = arr
-                    self.append("[device] \(arr.count) 台（d 字段）")
-                } else {
-                    self.append("[device] 响应: \(String(describing: r))")
+                guard let r = r else {
+                    self.append("[device] 校验失败（网络错误），保留本地状态")
+                    return
+                }
+                guard self.applyDeviceResponse(r) else { return }
+                if self.currentDeviceOnline {
+                    self.autoEnableAttempted = false
+                    return
+                }
+                if self.deviceLimitReached {
+                    self.append("[device] 在线设备数已达上限 \(self.deviceOnlineCount)/\(self.deviceMaxCount)，请先强制下线一台旧设备")
+                    return
+                }
+                if autoEnable && !self.autoEnableAttempted {
+                    self.autoEnableAttempted = true
+                    self.append("[device] 本机未上线且有名额，自动启用设备")
+                    self.enableDevice()
                 }
             }
         }
@@ -266,21 +342,49 @@ final class WebController: NSObject, ObservableObject {
 
     /// 启用当前设备：原版 /um {a:"b"}（登录后把本机上线，真正加入账号）
     func enableDevice() {
+        guard isLoggedIn else {
+            append("[device] 尚未登录，无法启用设备")
+            return
+        }
         guard let base = activeServer else { return }
         Task {
             let r = await PXVRNetwork.shared.call("um", params: [("a", "b")], baseURL: base)
-            await MainActor.run { self.append("[device] 启用设备: \(String(describing: r))") }
-            self.loadDevices()
+            await MainActor.run {
+                let code = Self.intValue(r?["r"]) ?? -99
+                let msg = (r?["m"] as? String) ?? ""
+                if code == 0 {
+                    self.append("[device] 启用设备成功")
+                    self.autoEnableAttempted = false
+                } else if code == 4 {
+                    self.deviceLimitReached = true
+                    self.append("[device] 启用失败：在线设备数已达上限，请先强制下线其他设备")
+                } else {
+                    self.append("[device] 启用失败 r=\(code) \(msg)")
+                }
+                self.loadDevices()
+            }
         }
     }
 
-    /// 对某台设备下手：原版 /um {a:"k", i:N}
-    func operateDevice(_ index: Int) {
+    /// 强制下线某台设备：原版 /um {a:"k", i:<cd>}。i 必须是设备条目的 cd，不是列表下标。
+    func operateDevice(cd: Int) {
+        guard cd >= 0 else {
+            append("[device] 该设备不可强制下线（cd=\(cd)）")
+            return
+        }
         guard let base = activeServer else { return }
         Task {
-            let r = await PXVRNetwork.shared.call("um", params: [("a", "k"), ("i", String(index))], baseURL: base)
-            await MainActor.run { self.append("[device] 操作 #\(index): \(String(describing: r))") }
-            self.loadDevices()
+            let r = await PXVRNetwork.shared.call("um", params: [("a", "k"), ("i", String(cd))], baseURL: base)
+            await MainActor.run {
+                let code = Self.intValue(r?["r"]) ?? -99
+                let msg = (r?["m"] as? String) ?? ""
+                if code == 0 {
+                    self.append("[device] 已强制下线设备 cd=\(cd)")
+                } else {
+                    self.append("[device] 强制下线失败 r=\(code) \(msg)")
+                }
+                self.loadDevices()
+            }
         }
     }
 
@@ -404,9 +508,12 @@ final class WebController: NSObject, ObservableObject {
                     self.append("[proxy] 登录后配置刷新：\(cfg.count) 字段，ph=\(cfg["ph"] ?? "?")，ralt=\(cfg["ralt"] ?? "?")")
                     // 配置到位后重开当前页面，之前 502 的那次会重试成功
                     self.load(self.lastRequested.isEmpty ? "https://www.pixiv.net" : self.lastRequested)
-                    // 登录后把本机上线，真正加入账号（原版在设备管理里手动点，这里顺手做掉）
-                    self.enableDevice()
                 }
+            }
+            // 登录后把本机上线（原版在设备管理里手动点，这里顺手做掉）
+            await MainActor.run {
+                self.autoEnableAttempted = false
+                self.enableDevice()
             }
         }
     }
@@ -416,6 +523,12 @@ final class WebController: NSObject, ObservableObject {
         // 原版登出只清 m_e（邮箱），设备 key 与会员时长都保留
         isLoggedIn = false
         memberEmail = ""
+        devices = []
+        deviceOnlineCount = 0
+        deviceMaxCount = 0
+        currentDeviceOnline = false
+        deviceLimitReached = false
+        autoEnableAttempted = false
         PXVRKeychain.clear()
         append("[login] 已退出登录")
     }

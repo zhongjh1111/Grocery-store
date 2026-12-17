@@ -70,10 +70,16 @@ struct PXVRMemberView: View {
             PXVRLoginView(controller: controller)
         }
         .onAppear {
-            guard !didLoad, controller.isLoggedIn else { return }
+            guard !didLoad else { return }
             didLoad = true
-            controller.loadDevices()
-            controller.loadPurchases()
+            // 向服务端校验会话与设备在线状态（本地 isLoggedIn 可能是残留）
+            controller.refreshAccountState(autoEnable: true)
+            if controller.isLoggedIn {
+                controller.loadPurchases()
+            }
+        }
+        .onChange(of: controller.isLoggedIn) { logged in
+            if logged in { controller.loadPurchases() }
         }
     }
 
@@ -272,10 +278,17 @@ struct PXVRMemberView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("设备管理").font(.system(size: 16)).foregroundColor(.black)
+                if controller.deviceMaxCount > 0 {
+                    Text("在线 \(controller.deviceOnlineCount)/\(controller.deviceMaxCount)")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
                 Spacer()
-                Button("启用设备") { controller.enableDevice() }
-                    .font(.system(size: 12)).foregroundColor(buttonBlue)
-                Button("刷新") { controller.loadDevices() }
+                if controller.isLoggedIn && !controller.currentDeviceOnline && !controller.deviceLimitReached {
+                    Button("启用设备") { controller.enableDevice() }
+                        .font(.system(size: 12)).foregroundColor(buttonBlue)
+                }
+                Button("刷新") { controller.refreshAccountState(autoEnable: false) }
                     .font(.system(size: 12)).foregroundColor(buttonBlue)
             }
             .padding(.horizontal, 16).padding(.vertical, 14)
@@ -285,7 +298,8 @@ struct PXVRMemberView: View {
                     .font(.system(size: 12)).foregroundColor(.secondary)
                     .padding(.horizontal, 16).padding(.bottom, 14)
             } else {
-                ForEach(Array(controller.devices.enumerated()), id: \.offset) { idx, dev in
+                ForEach(Array(controller.devices.enumerated()), id: \.offset) { _, dev in
+                    let cd = WebController.deviceCD(dev)
                     Divider().padding(.horizontal, 16)
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
@@ -293,20 +307,35 @@ struct PXVRMemberView: View {
                             HStack(spacing: 4) {
                                 Text(deviceState(dev))
                                     .font(.system(size: 10))
-                                    .foregroundColor(deviceOnline(dev) ? green : .secondary)
+                                    .foregroundColor(deviceStateColor(dev))
                                 Text(deviceTime(dev)).font(.system(size: 11)).foregroundColor(.secondary)
                             }
                         }
                         Spacer()
-                        Button(deviceOnline(dev) ? "下线" : "移除") { controller.operateDevice(idx) }
-                            .font(.system(size: 11))
-                            .foregroundColor(buttonBlue)
+                        if cd >= 0 {
+                            Button("强制下线") { controller.operateDevice(cd: cd) }
+                                .font(.system(size: 11))
+                                .foregroundColor(buttonBlue)
+                        } else if cd == -2 && !controller.currentDeviceOnline && !controller.deviceLimitReached {
+                            Button("启用设备") { controller.enableDevice() }
+                                .font(.system(size: 11))
+                                .foregroundColor(buttonBlue)
+                        }
                     }
                     .padding(.horizontal, 16).padding(.vertical, 9)
                 }
             }
 
-            Text("可同时在线设备数以服务端为准")
+            if controller.isLoggedIn && !controller.currentDeviceOnline && controller.deviceLimitReached {
+                Text("在线设备数已达上限（\(controller.deviceOnlineCount)/\(controller.deviceMaxCount)），请先强制下线一台旧设备，再启用本机。")
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(hex: 0xC0392B))
+                    .padding(.horizontal, 16).padding(.bottom, 10)
+            }
+
+            Text(controller.deviceMaxCount > 0
+                 ? "当前在线 \(controller.deviceOnlineCount) 台 / 可同时在线 \(controller.deviceMaxCount) 台"
+                 : "可同时在线设备数以服务端为准")
                 .font(.system(size: 10)).foregroundColor(.secondary)
                 .padding(.horizontal, 16).padding(.vertical, 10)
         }
@@ -315,15 +344,35 @@ struct PXVRMemberView: View {
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(hex: 0xE8E8E8), lineWidth: 0.8))
     }
 
-    private func deviceOnline(_ d: [String: Any]) -> Bool {
-        (d["cd"] as? Int) == 0
+    private func deviceState(_ d: [String: Any]) -> String {
+        let cd = WebController.deviceCD(d)
+        if cd == -2 {
+            if controller.currentDeviceOnline { return "● 当前在线" }
+            if controller.deviceLimitReached { return "未上线 · 在线名额已满" }
+            return "未上线"
+        }
+        return cd >= 0 ? "● 在线" : "已下线"
     }
 
-    private func deviceState(_ d: [String: Any]) -> String {
-        deviceOnline(d) ? "● 在线" : "未上线"
+    private func deviceStateColor(_ d: [String: Any]) -> Color {
+        let cd = WebController.deviceCD(d)
+        if cd == -2 {
+            if controller.currentDeviceOnline { return green }
+            if controller.deviceLimitReached { return Color(hex: 0xC0392B) }
+            return .secondary
+        }
+        return cd >= 0 ? green : .secondary
     }
 
     private func deviceName(_ d: [String: Any]) -> String {
+        let raw = deviceModel(d)
+        if WebController.deviceCD(d) == -2 {
+            return raw == "未知设备" ? "当前设备" : "当前设备（\(raw)）"
+        }
+        return raw
+    }
+
+    private func deviceModel(_ d: [String: Any]) -> String {
         for k in ["dm", "n", "name", "model", "dn"] {
             if let v = d[k] as? String, !v.isEmpty, v != "重要说明" { return v }
         }

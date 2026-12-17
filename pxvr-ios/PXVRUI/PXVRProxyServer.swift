@@ -171,8 +171,7 @@ final class PXVRProxyServer {
     }
 
     /// 对应原版 lj0.c()：连节点、Host 留原站、加鉴权头。
-    /// 走手写 HTTP/1.1（PXVRRawHTTP）：URLSession 会协商成 h2，
-    /// 而 h2 用 :authority 表达主机，Host 头不参与路由 → 节点 302 死循环。
+    /// 走 HTTP/2（URLSession + 指定节点隧道）：节点只认 h2，且必须按传入路由建连。
     private func fetch(conn: NWConnection, target: URL, method: String, body: Data,
                        clientHeaders: [String: String], routes: [PXVRRouter.Route]) {
         guard let r = routes.first else {
@@ -222,6 +221,7 @@ final class PXVRProxyServer {
         Task {
             do {
                 let resp = try await PXVRRawHTTP.requestH2(
+                    route: r,
                     host: host, method: method, path: path,
                     headers: hdrs,
                     body: (method == "GET" || method == "HEAD") ? nil : body)
@@ -229,31 +229,17 @@ final class PXVRProxyServer {
                 let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
                 PXVRLogger.info("[proxy] ← \(resp.status)  \(resp.body.count) 字节  \(host)\(path.prefix(30))  \(ms)ms")
 
-                // 回填节点统计，供下一次 /xc 的 f / sr 上报
-                if resp.status < 400 {
-                    PXVRNodeStats.shared.recordSuccess(address: r.address, latencyMs: ms, bytes: resp.body.count)
-                } else {
+                let loc = resp.headers["location"] ?? ""
+                // 节点鉴权失败长这样：302 → https://h.b00k.pw/errors-auth.html
+                let isNodeAuthFail = (300..<400).contains(resp.status)
+                    && (loc.contains("errors-auth") || loc.contains("b00k.pw"))
+                // 只有明确的节点/网关故障才换下一个节点。
+                // 站点自己的 400/404/422 是业务响应，换节点没用，更不能把节点拉黑。
+                let isNodeFailure = isNodeAuthFail || resp.status == 407
+                    || resp.status == 502 || resp.status == 503 || resp.status == 504
+
+                if isNodeFailure {
                     PXVRNodeStats.shared.recordFailure(address: r.address, latencyMs: ms)
-                }
-
-                // 302/4xx/5xx 说明这个节点不通（鉴权失败也是 302），换下一个
-                if resp.status >= 300 {
-                    // 节点鉴权失败的长这样：302 → https://h.b00k.pw/errors-auth.html
-                    let loc = resp.headers["location"] ?? ""
-                    let isNodeAuthFail = loc.contains("errors-auth") || loc.contains("b00k.pw")
-
-                    // 真正的跳转（如 /login.php → /login）原样交给 WebView，
-                    // 但改写成代理路径，避免跳出代理
-                    if resp.status < 400, !loc.isEmpty, !isNodeAuthFail {
-                        let abs = URL(string: loc, relativeTo: target)?.absoluteString ?? loc
-                        let fixed = Self.proxyPath(abs) ?? loc
-                        PXVRLogger.info("[proxy] 跳转 \(resp.status) → \(abs.prefix(70))")
-                        self.respond(conn, status: resp.status, reason: "Redirect",
-                                     mime: "text/html", body: resp.body,
-                                     headers: ["Location": fixed])
-                        return
-                    }
-
                     self.router.markFailed(r.address)
                     if !rest.isEmpty {
                         PXVRLogger.info("[proxy] \(r.address) 返回 \(resp.status)，换下一个 → \(rest[0].address)")
@@ -264,6 +250,23 @@ final class PXVRProxyServer {
                     PXVRLogger.warning("[proxy] 所有节点都失败，最后一个状态 \(resp.status)")
                     self.respond(conn, status: 502, reason: "Bad Gateway", mime: "text/plain",
                                  body: Data("upstream: all routes failed (\(resp.status))".utf8))
+                    return
+                }
+
+                if resp.status < 400 {
+                    // 回填节点统计，供下一次 /xc 的 f / sr 上报
+                    PXVRNodeStats.shared.recordSuccess(address: r.address, latencyMs: ms, bytes: resp.body.count)
+                }
+
+                // 真正的跳转（如 /login.php → /login）原样交给 WebView，
+                // 但改写成代理路径，避免跳出代理
+                if resp.status < 400, !loc.isEmpty {
+                    let abs = URL(string: loc, relativeTo: target)?.absoluteString ?? loc
+                    let fixed = Self.proxyPath(abs) ?? loc
+                    PXVRLogger.info("[proxy] 跳转 \(resp.status) → \(abs.prefix(70))")
+                    self.respond(conn, status: resp.status, reason: "Redirect",
+                                 mime: "text/html", body: resp.body,
+                                 headers: ["Location": fixed])
                     return
                 }
 

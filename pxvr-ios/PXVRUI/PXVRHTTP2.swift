@@ -4,7 +4,7 @@
 //
 //  用系统 URLSession 走 HTTP/2 连节点（ALPN h2）。
 //
-//  路径：URLSession ──(CONNECT 隧道)──▶ PXVRConnectTunnel ──▶ 节点 IP:port
+//  路径：URLSession ──(CONNECT 隧道)──▶ PXVRConnectTunnel ──▶ 指定节点 IP:port
 //        URLSession 与节点做 TLS(SNI=目标域名, ALPN h2)，发 h2 请求（:authority=目标域名，带 x-pxb）
 //
 //  为什么：原版 OkHttp 默认协议 [h2, http/1.1] 优先 h2；节点现在只回 h2，
@@ -14,60 +14,126 @@
 import Foundation
 import Network
 
-/// 本地 CONNECT 隧道：只把连接导到路由表选出的节点，对别的程序不开放。
-final class PXVRConnectTunnel {
-    static let shared = PXVRConnectTunnel()
-    private let queue = DispatchQueue(label: "pxvr.h2tunnel")
-    private var listener: NWListener?
-    private(set) var port: UInt16 = 0
-    private var done = false
+/// 每条上游节点一条固定隧道。路由重试必须真正连到当前选中的节点，
+/// 不能再从路由表临时取“第一个”（并发时会把鉴权头和实际连接错配）。
+final class PXVRConnectTunnelPool {
+    static let shared = PXVRConnectTunnelPool()
 
-    /// 目标主机 → 节点 (host, port)
-    var pickRoute: ((String) -> (String, UInt16)?)?
+    private let lock = NSLock()
+    private var tunnels: [String: PXVRConnectTunnel] = [:]
+
+    func tunnel(for route: PXVRRouter.Route) -> PXVRConnectTunnel {
+        let key = "\(route.host):\(route.port)"
+        lock.lock()
+        defer { lock.unlock() }
+        if let t = tunnels[key] { return t }
+        let t = PXVRConnectTunnel(upstreamHost: route.host,
+                                  upstreamPort: UInt16(clamping: route.port))
+        tunnels[key] = t
+        return t
+    }
+}
+
+/// 本地 CONNECT 隧道：固定转发到构造时指定的节点，对别的程序不开放。
+final class PXVRConnectTunnel {
+    let upstreamHost: String
+    let upstreamPort: UInt16
+
+    private enum StartState { case idle, starting, ready, failed }
+    private let condition = NSCondition()
+    private var startState: StartState = .idle
+    private var listener: NWListener?
+    private var _port: UInt16 = 0
+
+    private let listenQueue = DispatchQueue(label: "pxvr.h2tunnel.listen")
+
+    var port: UInt16 {
+        condition.lock()
+        defer { condition.unlock() }
+        return _port
+    }
+
+    init(upstreamHost: String, upstreamPort: UInt16) {
+        self.upstreamHost = upstreamHost
+        self.upstreamPort = upstreamPort
+    }
 
     func ensureStarted() {
-        let sem = DispatchSemaphore(value: 0)
-        queue.async { [weak self] in
-            guard let self = self else { sem.signal(); return }
-            if self.done { sem.signal(); return }
-            do {
-                let params = NWParameters.tcp
-                params.allowLocalEndpointReuse = true
-                params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-                let l: NWListener
-                do { l = try NWListener(using: params) }
-                catch { l = try NWListener(using: .tcp, on: .any) }
-                l.newConnectionHandler = { [weak self] conn in self?.handleClient(conn) }
-                l.stateUpdateHandler = { [weak self] state in
-                    switch state {
-                    case .ready:
-                        self?.port = l.port?.rawValue ?? 0
-                        self?.done = true
-                        sem.signal()
-                        PXVRLogger.info("[h2] 隧道监听 127.0.0.1:\(self?.port ?? 0)")
-                    case .failed(let e):
-                        PXVRLogger.warning("[h2] 隧道启动失败: \(e)")
-                        sem.signal()
-                    default:
-                        break
-                    }
-                }
-                self.listener = l
-                l.start(queue: self.queue)
-            } catch {
-                PXVRLogger.warning("[h2] 隧道创建失败: \(error)")
-                sem.signal()
-            }
+        condition.lock()
+        if startState == .ready {
+            condition.unlock()
+            return
         }
-        _ = sem.wait(timeout: .now() + 3)
+        if startState == .starting {
+            let deadline = Date().addingTimeInterval(4)
+            while startState == .starting && condition.wait(until: deadline) {}
+            condition.unlock()
+            return
+        }
+        startState = .starting
+        condition.unlock()
+
+        do {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+            let l: NWListener
+            do { l = try NWListener(using: params) }
+            catch { l = try NWListener(using: .tcp, on: .any) }
+
+            l.newConnectionHandler = { [weak self] conn in self?.handleClient(conn) }
+            l.stateUpdateHandler = { [weak self] state in
+                guard let self = self else { return }
+                switch state {
+                case .ready:
+                    self.condition.lock()
+                    self._port = l.port?.rawValue ?? 0
+                    self.startState = .ready
+                    self.condition.broadcast()
+                    self.condition.unlock()
+                case .failed(let e):
+                    PXVRLogger.warning("[h2] 隧道启动失败 \(self.upstreamHost):\(self.upstreamPort): \(e)")
+                    self.condition.lock()
+                    self.startState = .failed
+                    self.condition.broadcast()
+                    self.condition.unlock()
+                default:
+                    break
+                }
+            }
+            condition.lock()
+            listener = l
+            condition.unlock()
+            l.start(queue: listenQueue)
+        } catch {
+            PXVRLogger.warning("[h2] 隧道创建失败: \(error)")
+            condition.lock()
+            startState = .failed
+            condition.broadcast()
+            condition.unlock()
+            return
+        }
+
+        condition.lock()
+        let deadline = Date().addingTimeInterval(4)
+        while startState == .starting && condition.wait(until: deadline) {}
+        let ok = (startState == .ready)
+        if !ok { startState = .failed }
+        let p = _port
+        condition.unlock()
+        if ok {
+            PXVRLogger.info("[h2] 隧道 127.0.0.1:\(p) → \(upstreamHost):\(upstreamPort)")
+        }
     }
 
     private func handleClient(_ conn: NWConnection) {
-        conn.start(queue: queue)
-        readConnectHead(conn, buffer: Data())
+        // 每条连接一个串行队列，避免全局并发回调共享可变状态
+        let q = DispatchQueue(label: "pxvr.h2conn")
+        conn.start(queue: q)
+        readConnectHead(conn, buffer: Data(), queue: q)
     }
 
-    private func readConnectHead(_ conn: NWConnection, buffer: Data) {
+    private func readConnectHead(_ conn: NWConnection, buffer: Data, queue: DispatchQueue) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isDone, err in
             guard let self = self else { conn.cancel(); return }
             var buf = buffer
@@ -75,16 +141,16 @@ final class PXVRConnectTunnel {
             if let r = buf.range(of: Data("\r\n\r\n".utf8)) {
                 let head = String(decoding: buf[..<r.lowerBound], as: UTF8.self)
                 let leftover = Data(buf[r.upperBound...])
-                self.dialUpstream(client: conn, head: head, leftover: leftover)
+                self.dialUpstream(client: conn, head: head, leftover: leftover, queue: queue)
             } else if isDone || err != nil || buf.count > 16384 {
                 conn.cancel()
             } else {
-                self.readConnectHead(conn, buffer: buf)
+                self.readConnectHead(conn, buffer: buf, queue: queue)
             }
         }
     }
 
-    private func dialUpstream(client: NWConnection, head: String, leftover: Data) {
+    private func dialUpstream(client: NWConnection, head: String, leftover: Data, queue: DispatchQueue) {
         let line = head.split(separator: "\r\n").first.map(String.init) ?? ""
         let parts = line.split(separator: " ").map(String.init)
         guard parts.count >= 2, parts[0].uppercased() == "CONNECT" else {
@@ -94,27 +160,52 @@ final class PXVRConnectTunnel {
         }
         let hostPort = parts[1]
         let host = hostPort.split(separator: ":").first.map(String.init) ?? hostPort
-        guard let t = pickRoute?(host) else {
-            PXVRLogger.warning("[h2] 无可用节点 \(host)")
+
+        guard let upPort = NWEndpoint.Port(rawValue: upstreamPort) else {
             client.send(content: Data("HTTP/1.1 502 Bad Gateway\r\n\r\n".utf8),
                         completion: .contentProcessed { _ in client.cancel() })
             return
         }
-        PXVRLogger.info("[h2] CONNECT \(host) → \(t.0):\(t.1)")
-        let up = NWConnection(host: NWEndpoint.Host(t.0),
-                              port: NWEndpoint.Port(rawValue: t.1) ?? 443,
-                              using: .tcp)
-        up.start(queue: queue)
-        client.send(content: Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8),
-                    completion: .contentProcessed { _ in })
-        if !leftover.isEmpty {
-            up.send(content: leftover, completion: .contentProcessed { _ in })
+        let up = NWConnection(host: NWEndpoint.Host(upstreamHost), port: upPort, using: .tcp)
+        var settled = false
+
+        up.stateUpdateHandler = { [weak self] state in
+            guard let self = self, !settled else { return }
+            switch state {
+            case .ready:
+                settled = true
+                PXVRLogger.info("[h2] CONNECT \(host) → \(self.upstreamHost):\(self.upstreamPort)")
+                client.send(content: Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8),
+                            completion: .contentProcessed { _ in
+                    if !leftover.isEmpty {
+                        up.send(content: leftover, completion: .contentProcessed { _ in })
+                    }
+                    self.pipe(client, to: up, queue: queue)
+                    self.pipe(up, to: client, queue: queue)
+                })
+            case .failed(let e):
+                settled = true
+                PXVRLogger.warning("[h2] 节点连接失败 \(self.upstreamHost):\(self.upstreamPort): \(e)")
+                client.send(content: Data("HTTP/1.1 502 Bad Gateway\r\n\r\n".utf8),
+                            completion: .contentProcessed { _ in client.cancel() })
+                up.cancel()
+            default:
+                break
+            }
         }
-        pipe(client, to: up)
-        pipe(up, to: client)
+        up.start(queue: queue)
+
+        queue.asyncAfter(deadline: .now() + 8) { [weak self] in
+            guard let self = self, !settled else { return }
+            settled = true
+            PXVRLogger.warning("[h2] 节点连接超时 \(self.upstreamHost):\(self.upstreamPort)")
+            client.send(content: Data("HTTP/1.1 502 Bad Gateway\r\n\r\n".utf8),
+                        completion: .contentProcessed { _ in client.cancel() })
+            up.cancel()
+        }
     }
 
-    private func pipe(_ from: NWConnection, to: NWConnection) {
+    private func pipe(_ from: NWConnection, to: NWConnection, queue: DispatchQueue) {
         from.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isDone, err in
             if let d = data, !d.isEmpty {
                 to.send(content: d, completion: .contentProcessed { se in
@@ -126,24 +217,22 @@ final class PXVRConnectTunnel {
                 from.cancel()
                 return
             }
-            self?.pipe(from, to: to)
+            self?.pipe(from, to: to, queue: queue)
         }
     }
 }
 
 extension PXVRRawHTTP {
-    /// 走 HTTP/2（URLSession + CONNECT 隧道到节点）
-    static func requestH2(host: String, method: String, path: String,
+    /// 走 HTTP/2（URLSession + 指定节点的 CONNECT 隧道）
+    /// route 必传：鉴权头来自哪条路由，TCP 就必须连哪条路由。
+    static func requestH2(route: PXVRRouter.Route,
+                          host: String, method: String, path: String,
                           headers: [String: String], body: Data?,
                           timeout: TimeInterval = 10) async throws -> Response {
-        let tunnel = PXVRConnectTunnel.shared
-        tunnel.pickRoute = { h in
-            let chain = PXVRProxyServer.shared.router.chain(for: h)
-            guard let r = chain.first else { return nil }
-            return (r.host, UInt16(r.port))
-        }
+        let tunnel = PXVRConnectTunnelPool.shared.tunnel(for: route)
         tunnel.ensureStarted()
-        guard tunnel.port > 0 else { throw URLError(.cannotConnectToHost) }
+        let tunnelPort = tunnel.port
+        guard tunnelPort > 0 else { throw URLError(.cannotConnectToHost) }
 
         guard let url = URL(string: "https://\(host)\(path)") else { throw URLError(.badURL) }
         var req = URLRequest(url: url)
@@ -159,7 +248,7 @@ extension PXVRRawHTTP {
             req.setValue(v, forHTTPHeaderField: k)
         }
 
-        let p = Int(tunnel.port)
+        let p = Int(tunnelPort)
         let cfg = URLSessionConfiguration.ephemeral
         // iOS 上 kCFNetworkProxies* 常量不可用，connectionProxyDictionary 用字符串键
         cfg.connectionProxyDictionary = [
