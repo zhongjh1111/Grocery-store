@@ -79,7 +79,7 @@ struct PXVRMemberView: View {
             }
         }
         .onChange(of: controller.isLoggedIn) { logged in
-            if logged in { controller.loadPurchases() }
+            if logged { controller.loadPurchases() }
         }
     }
 
