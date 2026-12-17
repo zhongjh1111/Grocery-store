@@ -87,6 +87,7 @@ struct RootView: View {
     @State private var showAddressInput = false
     @State private var activeSheet: PXVRSheet?
     @State private var hasShownNotices = false
+    @State private var showDevicePrompt = false
     @State private var nightMode = false
     @State private var desktopMode = false
     @State private var dataSync = true
@@ -142,6 +143,11 @@ struct RootView: View {
                 activeSheet = .member
             }
         }
+        .onChange(of: controller.needsDevicePrompt) { need in
+            guard need else { return }
+            controller.needsDevicePrompt = false
+            if activeSheet == nil { showDevicePrompt = true }
+        }
         .onChange(of: controller.notices.count) { count in
             if count > 0, !hasShownNotices {
                 hasShownNotices = true
@@ -161,6 +167,14 @@ struct RootView: View {
             TextField("https://", text: $address)
             Button("取消", role: .cancel) {}
             Button("打开") { controller.load(address) }
+        }
+        .alert("当前设备未上线", isPresented: $showDevicePrompt) {
+            Button("稍后", role: .cancel) {}
+            Button("去会员页") { activeSheet = .member }
+        } message: {
+            Text(controller.deviceLimitReached
+                 ? "在线设备数已达上限，请前往会员页下线一台旧设备后，再手动启用本机。"
+                 : "请前往会员页手动启用当前设备。")
         }
         .onAppear {
             PXVRProxyServer.shared.start()

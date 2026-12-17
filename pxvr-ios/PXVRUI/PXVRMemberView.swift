@@ -73,7 +73,7 @@ struct PXVRMemberView: View {
             guard !didLoad else { return }
             didLoad = true
             // 向服务端校验会话与设备在线状态（本地 isLoggedIn 可能是残留）
-            controller.refreshAccountState(autoEnable: true)
+            controller.refreshAccountState()
             if controller.isLoggedIn {
                 controller.loadPurchases()
             }
@@ -288,7 +288,7 @@ struct PXVRMemberView: View {
                     Button("启用设备") { controller.enableDevice() }
                         .font(.system(size: 12)).foregroundColor(buttonBlue)
                 }
-                Button("刷新") { controller.refreshAccountState(autoEnable: false) }
+                Button("刷新") { controller.refreshAccountState() }
                     .font(.system(size: 12)).foregroundColor(buttonBlue)
             }
             .padding(.horizontal, 16).padding(.vertical, 14)
@@ -327,9 +327,14 @@ struct PXVRMemberView: View {
             }
 
             if controller.isLoggedIn && !controller.currentDeviceOnline && controller.deviceLimitReached {
-                Text("在线设备数已达上限（\(controller.deviceOnlineCount)/\(controller.deviceMaxCount)），请先强制下线一台旧设备，再启用本机。")
+                Text("在线设备数已达上限（\(controller.deviceOnlineCount)/\(controller.deviceMaxCount)），请先下线一台旧设备，再启用本机。")
                     .font(.system(size: 11))
                     .foregroundColor(Color(hex: 0xC0392B))
+                    .padding(.horizontal, 16).padding(.bottom, 10)
+            } else if controller.isLoggedIn && !controller.currentDeviceOnline {
+                Text("当前设备未上线，请手动点击「启用设备」。")
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(hex: 0xB26A00))
                     .padding(.horizontal, 16).padding(.bottom, 10)
             }
 
