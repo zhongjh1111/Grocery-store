@@ -269,13 +269,8 @@ extension PXVRRawHTTP {
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
-        let (data, response): (Data, URLResponse) = try await withCheckedThrowingContinuation { cont in
-            session.dataTask(with: req) { d, r, e in
-                if let e = e { cont.resume(throwing: e) }
-                else if let r = r { cont.resume(returning: (d ?? Data(), r)) }
-                else { cont.resume(throwing: URLError(.badServerResponse)) }
-            }.resume()
-        }
+        // 用 async data(for:)：并行竞速时一旦别的节点先成功，取消本任务会真正取消底层 URLSession 请求
+        let (data, response) = try await session.data(for: req)
 
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         var hdrs: [String: String] = [:]

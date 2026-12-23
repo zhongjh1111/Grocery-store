@@ -170,18 +170,25 @@ final class PXVRProxyServer {
               clientHeaders: headers, routes: chain)
     }
 
-    /// 对应原版 lj0.c()：连节点、Host 留原站、加鉴权头。
-    /// 走 HTTP/2（URLSession + 指定节点隧道）：节点只认 h2，且必须按传入路由建连。
+    private struct RouteAttempt {
+        let route: PXVRRouter.Route
+        let response: PXVRRawHTTP.Response?
+        let ms: Int
+        let failed: Bool
+        let detail: String
+    }
+
+    /// 对应原版节点路由：Host 留原站、加节点鉴权头、302 鉴权失败淘汰。
+    /// 改成并行竞速：所有候选节点同时发，第一个可用响应胜出，其余立即取消。
     private func fetch(conn: NWConnection, target: URL, method: String, body: Data,
                        clientHeaders: [String: String], routes: [PXVRRouter.Route]) {
-        guard let r = routes.first else {
+        guard !routes.isEmpty else {
             fetchDirect(conn: conn, target: target, method: method, body: body,
                         contentType: clientHeaders["Content-Type"], allowFallback: false)
             return
         }
-        let rest = Array(routes.dropFirst())
 
-        let host = target.host ?? r.host
+        let host = target.host ?? routes[0].host
         var path = target.path.isEmpty ? "/" : target.path
         if let q = URLComponents(url: target, resolvingAgainstBaseURL: false)?.percentEncodedQuery,
            !q.isEmpty {
@@ -213,110 +220,183 @@ final class PXVRProxyServer {
             hdrs["Referer"] = "https://www.pixiv.net/"
         }
 
-        if let n = r.headerName, let v = r.headerValue { hdrs[n] = v }
-
-        PXVRLogger.info("[proxy] 路由 \(host) → \(r.address)  (\(r.headerName ?? "直连IP"))")
+        let requestBody = (method == "GET" || method == "HEAD") ? nil : body
+        let addresses = routes.map(\.address).joined(separator: " | ")
+        PXVRLogger.info("[proxy] 并行 \(host)\(path.prefix(30)) → \(routes.count) 个节点: \(addresses)")
 
         let startedAt = Date()
         Task {
-            do {
-                let resp = try await PXVRRawHTTP.requestH2(
-                    route: r,
-                    host: host, method: method, path: path,
-                    headers: hdrs,
-                    body: (method == "GET" || method == "HEAD") ? nil : body)
+            let (winner, attempts) = await self.raceRoutes(
+                host: host, method: method, path: path,
+                headers: hdrs, body: requestBody, routes: routes)
+            let totalMs = Int(Date().timeIntervalSince(startedAt) * 1000)
 
-                let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
-                PXVRLogger.info("[proxy] ← \(resp.status)  \(resp.body.count) 字节  \(host)\(path.prefix(30))  \(ms)ms")
-
-                let loc = resp.headers["location"] ?? ""
-                // 节点鉴权失败长这样：302 → https://h.b00k.pw/errors-auth.html
-                let isNodeAuthFail = (300..<400).contains(resp.status)
-                    && (loc.contains("errors-auth") || loc.contains("b00k.pw"))
-                // 只有明确的节点/网关故障才换下一个节点。
-                // 站点自己的 400/404/422 是业务响应，换节点没用，更不能把节点拉黑。
-                let isNodeFailure = isNodeAuthFail || resp.status == 407
-                    || resp.status == 502 || resp.status == 503 || resp.status == 504
-
-                if isNodeFailure {
-                    PXVRNodeStats.shared.recordFailure(address: r.address, latencyMs: ms)
-                    self.router.markFailed(r.address)
-                    if !rest.isEmpty {
-                        PXVRLogger.info("[proxy] \(r.address) 返回 \(resp.status)，换下一个 → \(rest[0].address)")
-                        self.fetch(conn: conn, target: target, method: method, body: body,
-                                   clientHeaders: clientHeaders, routes: rest)
-                        return
-                    }
-                    PXVRLogger.warning("[proxy] 所有节点都失败，最后一个状态 \(resp.status)")
-                    self.respond(conn, status: 502, reason: "Bad Gateway", mime: "text/plain",
-                                 body: Data("upstream: all routes failed (\(resp.status))".utf8))
-                    return
-                }
-
-                if resp.status < 400 {
-                    // 回填节点统计，供下一次 /xc 的 f / sr 上报
-                    PXVRNodeStats.shared.recordSuccess(address: r.address, latencyMs: ms, bytes: resp.body.count)
-                }
-
-                // 真正的跳转（如 /login.php → /login）原样交给 WebView，
-                // 但改写成代理路径，避免跳出代理
-                if resp.status < 400, !loc.isEmpty {
-                    let abs = URL(string: loc, relativeTo: target)?.absoluteString ?? loc
-                    let fixed = Self.proxyPath(abs) ?? loc
-                    PXVRLogger.info("[proxy] 跳转 \(resp.status) → \(abs.prefix(70))")
-                    self.respond(conn, status: resp.status, reason: "Redirect",
-                                 mime: "text/html", body: resp.body,
-                                 headers: ["Location": fixed])
-                    return
-                }
-
-                let mime = resp.headers["content-type"] ?? "application/octet-stream"
-                var payload = resp.body
-                if mime.contains("html") || mime.contains("css") {
-                    if var text = String(data: payload, encoding: .utf8) {
-                        // ① 图片域名改写（i.pximg.net → i-cf.pximg.net 等）
-                        text = self.router.rewriteHosts(text)
-                        // ② 代理补丁：真实基址 + fetch/XHR 拦截（必须在页面脚本之前）
-                        if mime.contains("html") {
-                            let base = "\(target.scheme ?? "https")://\(target.host ?? "")"
-                            let head = "<script>window.__PXVR_BASE__=\"\(base)\";</script><script>\(Self.proxyShimJS)</script>"
-                            if let r = text.range(of: "<head>", options: .caseInsensitive) {
-                                text.insert(contentsOf: head, at: r.upperBound)
-                            } else {
-                                text = head + text
-                            }
-                        }
-                        // ③ 页面注入（jquery / tuf / 主题脚本）
-                        if mime.contains("html"),
-                           let scripts = self.router.injection(for: target.absoluteString) {
-                            if let r = text.range(of: "</body>", options: .backwards) {
-                                text.insert(contentsOf: scripts, at: r.lowerBound)
-                            } else {
-                                text += scripts
-                            }
-                            PXVRLogger.info("[proxy] 已注入脚本 \(target.host ?? "")")
-                        }
-                        // ③ 链接改写成本地代理路径
-                        payload = Data(Self.rewrite(text, base: target).utf8)
-                    }
-                }
-                self.respond(conn, status: resp.status,
-                             reason: resp.status == 200 ? "OK" : "Status",
-                             mime: mime, body: payload,
-                             headers: Self.forwardableHeaders(resp.headers))
-            } catch {
-                self.router.markFailed(r.address)
-                if !rest.isEmpty {
-                    PXVRLogger.info("[proxy] \(r.address) 失败，换下一个 → \(rest[0].address)")
-                    self.fetch(conn: conn, target: target, method: method, body: body,
-                               clientHeaders: clientHeaders, routes: rest)
-                    return
-                }
-                PXVRLogger.warning("[proxy] 抓取失败: \(error.localizedDescription)")
-                self.respond(conn, status: 502, reason: "Bad Gateway", mime: "text/plain",
-                             body: Data("upstream: \(error.localizedDescription)".utf8))
+            guard let win = winner, let resp = win.response else {
+                let summary = attempts.map { "\($0.route.address) \($0.detail)" }.joined(separator: " | ")
+                PXVRLogger.warning("[proxy] 全部失败 \(host)\(path.prefix(40)) | \(summary.isEmpty ? "无可用节点" : summary) | 共 \(totalMs)ms")
+                let html = Self.failureHTML(
+                    url: target.absoluteString,
+                    attempts: attempts.map { ($0.route.address, $0.detail, $0.ms) },
+                    totalMs: totalMs)
+                self.respond(conn, status: 502, reason: "Bad Gateway",
+                             mime: "text/html; charset=utf-8", body: Data(html.utf8))
+                return
             }
+
+            PXVRLogger.info("[proxy] ← \(resp.status)  \(resp.body.count) 字节  \(host)\(path.prefix(30))  \(totalMs)ms  胜出 \(win.route.address)")
+
+            let loc = resp.headers["location"] ?? ""
+            // 真正的跳转（如 /login.php → /login）原样交给 WebView，
+            // 但改写成代理路径，避免跳出代理
+            if resp.status < 400, !loc.isEmpty {
+                let abs = URL(string: loc, relativeTo: target)?.absoluteString ?? loc
+                let fixed = Self.proxyPath(abs) ?? loc
+                PXVRLogger.info("[proxy] 跳转 \(resp.status) → \(abs.prefix(70))")
+                self.respond(conn, status: resp.status, reason: "Redirect",
+                             mime: "text/html", body: resp.body,
+                             headers: ["Location": fixed])
+                return
+            }
+
+            let mime = resp.headers["content-type"] ?? "application/octet-stream"
+            var payload = resp.body
+            if mime.contains("html") || mime.contains("css") {
+                if var text = String(data: payload, encoding: .utf8) {
+                    // ① 图片域名改写（i.pximg.net → i-cf.pximg.net 等）
+                    text = self.router.rewriteHosts(text)
+                    // ② 代理补丁：真实基址 + fetch/XHR 拦截（必须在页面脚本之前）
+                    if mime.contains("html") {
+                        let base = "\(target.scheme ?? "https")://\(target.host ?? "")"
+                        let head = "<script>window.__PXVR_BASE__=\"\(base)\";</script><script>\(Self.proxyShimJS)</script>"
+                        if let r = text.range(of: "<head>", options: .caseInsensitive) {
+                            text.insert(contentsOf: head, at: r.upperBound)
+                        } else {
+                            text = head + text
+                        }
+                    }
+                    // ③ 页面注入（jquery / tuf / 主题脚本）
+                    if mime.contains("html"),
+                       let scripts = self.router.injection(for: target.absoluteString) {
+                        if let r = text.range(of: "</body>", options: .backwards) {
+                            text.insert(contentsOf: scripts, at: r.lowerBound)
+                        } else {
+                            text += scripts
+                        }
+                        PXVRLogger.info("[proxy] 已注入脚本 \(target.host ?? "")")
+                    }
+                    // ④ 链接改写成本地代理路径
+                    payload = Data(Self.rewrite(text, base: target).utf8)
+                }
+            }
+            self.respond(conn, status: resp.status,
+                         reason: resp.status == 200 ? "OK" : "Status",
+                         mime: mime, body: payload,
+                         headers: Self.forwardableHeaders(resp.headers))
         }
+    }
+
+    /// 并行请求全部候选节点；第一个可用响应返回后立刻取消其余节点。
+    private func raceRoutes(host: String, method: String, path: String,
+                            headers: [String: String], body: Data?,
+                            routes: [PXVRRouter.Route]) async -> (RouteAttempt?, [RouteAttempt]) {
+        await withTaskGroup(of: RouteAttempt.self) { group in
+            for route in routes {
+                group.addTask {
+                    await self.attemptRoute(route: route, host: host, method: method,
+                                            path: path, headers: headers, body: body)
+                }
+            }
+            var seen: [String: RouteAttempt] = [:]
+            for await r in group {
+                seen[r.route.address] = r
+                if !r.failed {
+                    group.cancelAll()
+                    return (r, routes.compactMap { seen[$0.address] })
+                }
+            }
+            return (nil, routes.compactMap { seen[$0.address] })
+        }
+    }
+
+    private func attemptRoute(route: PXVRRouter.Route, host: String, method: String,
+                              path: String, headers: [String: String], body: Data?) async -> RouteAttempt {
+        var hdrs = headers
+        if let n = route.headerName, let v = route.headerValue { hdrs[n] = v }
+        let startedAt = Date()
+        do {
+            let resp = try await PXVRRawHTTP.requestH2(
+                route: route, host: host, method: method, path: path,
+                headers: hdrs, body: body)
+            let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
+            let loc = resp.headers["location"] ?? ""
+            // 节点鉴权失败长这样：302 → https://h.b00k.pw/errors-auth.html
+            let isNodeAuthFail = (300..<400).contains(resp.status)
+                && (loc.contains("errors-auth") || loc.contains("b00k.pw"))
+            // 只有节点/网关级故障才淘汰；站点 400/404/422 是正常业务响应，直接算可用
+            let isNodeFailure = isNodeAuthFail || [407, 502, 503, 504].contains(resp.status)
+            if isNodeFailure {
+                router.markFailed(route.address)
+                PXVRNodeStats.shared.recordFailure(address: route.address, latencyMs: ms)
+                PXVRLogger.warning("[proxy] ✗ \(route.address) HTTP \(resp.status) \(host)\(path.prefix(24)) \(ms)ms")
+                return RouteAttempt(route: route, response: nil, ms: ms, failed: true, detail: "HTTP \(resp.status)")
+            }
+            router.markSuccess(route.address)
+            if resp.status < 400 {
+                PXVRNodeStats.shared.recordSuccess(address: route.address, latencyMs: ms, bytes: resp.body.count)
+            }
+            PXVRLogger.info("[proxy] ✓ \(route.address) HTTP \(resp.status) \(resp.body.count) 字节 \(host)\(path.prefix(24)) \(ms)ms")
+            return RouteAttempt(route: route, response: resp, ms: ms, failed: false, detail: "HTTP \(resp.status)")
+        } catch {
+            let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
+            let cancelled = Task.isCancelled || (error as? URLError)?.code == .cancelled
+            if cancelled {
+                PXVRLogger.info("[proxy] 取消 \(route.address) \(host)\(path.prefix(24)) \(ms)ms")
+                return RouteAttempt(route: route, response: nil, ms: ms, failed: true, detail: "已取消")
+            }
+            router.markFailed(route.address)
+            PXVRNodeStats.shared.recordFailure(address: route.address, latencyMs: ms)
+            PXVRLogger.warning("[proxy] ✗ \(route.address) \(error.localizedDescription) \(host)\(path.prefix(24)) \(ms)ms")
+            return RouteAttempt(route: route, response: nil, ms: ms, failed: true, detail: error.localizedDescription)
+        }
+    }
+
+    private static func htmlEscape(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    private static func failureHTML(url: String, attempts: [(String, String, Int)], totalMs: Int) -> String {
+        let rows: String
+        if attempts.isEmpty {
+            rows = "<li>没有可用节点</li>"
+        } else {
+            rows = attempts.map { addr, reason, ms in
+                "<li><b>\(htmlEscape(addr))</b><span>\(htmlEscape(reason)) · \(ms)ms</span></li>"
+            }.joined()
+        }
+        return """
+        <!doctype html><html><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>网络请求失败</title>
+        <style>
+        body{margin:0;padding:28px 20px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f6f7f9;color:#1f2328}
+        h1{font-size:20px;margin:0 0 10px}
+        p{font-size:13px;color:#59636e;line-height:1.6;word-break:break-all}
+        ul{list-style:none;padding:0;margin:18px 0;background:#fff;border:1px solid #e5e7eb;border-radius:10px}
+        li{padding:11px 14px;font-size:13px;border-bottom:1px solid #f0f1f3;display:flex;justify-content:space-between;gap:10px}
+        li:last-child{border-bottom:0}
+        li span{color:#8a8f98;text-align:right}
+        .tip{margin-top:16px;font-size:12px;color:#8a8f98}
+        </style></head><body>
+        <h1>网络请求失败</h1>
+        <p>\(htmlEscape(url))</p>
+        <p>已并行尝试 \(attempts.count) 个节点，耗时 \(totalMs)ms，均未返回可用响应：</p>
+        <ul>\(rows)</ul>
+        <p class="tip">下拉刷新或稍后重试。日志里搜索「全部失败」可查看同一份汇总。</p>
+        </body></html>
+        """
     }
 
     /// 没有路由时的直连（用 URLSession 就够）

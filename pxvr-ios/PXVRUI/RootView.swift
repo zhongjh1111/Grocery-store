@@ -226,7 +226,7 @@ struct RootView: View {
             onInputAddress: { closeMenu(); showAddressInput = true },
             onMember: { closeMenu(); activeSheet = .member },
             onFeedback: { closeMenu() },
-            onQuit: { closeMenu() },
+            onQuit: { closeMenu(); quitApp() },
             nightMode: $nightMode,
             desktopMode: $desktopMode,
             dataSync: $dataSync,
@@ -244,6 +244,13 @@ struct RootView: View {
     }
 
     private func closeMenu() { menuLevel = nil }
+
+    /// 退出：不调用登出接口，直接结束进程（系统随后回收）
+    private func quitApp() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            exit(0)
+        }
+    }
 
     /// 日志改成弹窗（长按标题或菜单里呼出）
     private func toggleLogs() {

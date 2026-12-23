@@ -69,6 +69,12 @@ final class PXVRRouter {
         failedAt[address] = Date()
     }
 
+    /// 节点成功响应后清除冷却，避免一次抖动让它 10 分钟内都排在最后
+    func markSuccess(_ address: String) {
+        lock.lock(); defer { lock.unlock() }
+        failedAt.removeValue(forKey: address)
+    }
+
     private func isCoolingDown(_ address: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard let t = failedAt[address] else { return false }
