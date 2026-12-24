@@ -203,3 +203,151 @@ jobs:
           name: PXVRUI-unsigned-ipa
           path: pxvr-ios/PXVRUI-unsigned.ipa
           if-no-files-found: error
+
+  # ---- 汇总本次 run + 全部 artifacts，自动发到邮箱 ----
+  notify:
+    needs: [build-and-test, build-ipa]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: 汇总 run 信息与 artifacts 清单
+        id: summary
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const run = await github.rest.actions.getWorkflowRun({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+            });
+            const jobs = await github.rest.actions.listJobsForWorkflowRun({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+              per_page: 100,
+            });
+            const arts = await github.rest.actions.listWorkflowRunArtifacts({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+              per_page: 100,
+            });
+
+            const r = run.data;
+            const commit = r.head_commit || {};
+            const lines = [];
+
+            lines.push(`Workflow: ${r.name}`);
+            lines.push(`Repository: ${r.repository.full_name}`);
+            lines.push(`Run: #${r.run_number} (ID ${r.id})`);
+            lines.push(`Event: ${r.event}`);
+            lines.push(`Branch/Ref: ${r.head_branch || r.head_sha}`);
+            lines.push(`Commit: ${r.head_sha}`);
+            lines.push(`Commit message: ${(commit.message || '').replace(/\n/g, ' ')}`);
+            lines.push(`Commit author: ${commit.author?.name || 'N/A'}`);
+            lines.push(`Actor: ${r.actor?.login || 'N/A'}`);
+            lines.push(`Status: ${r.status}`);
+            lines.push(`Conclusion: ${r.conclusion || 'in_progress'}`);
+            lines.push(`Created: ${r.created_at}`);
+            lines.push(`Updated: ${r.updated_at}`);
+            lines.push(`URL: ${r.html_url}`);
+
+            if (context.payload.pull_request) {
+              const pr = context.payload.pull_request;
+              lines.push(`PR: #${pr.number} ${pr.title}`);
+              lines.push(`PR URL: ${pr.html_url}`);
+            }
+
+            lines.push('');
+            lines.push('Jobs:');
+            for (const j of jobs.data.jobs) {
+              lines.push(`- ${j.name}: ${j.status} / ${j.conclusion || 'running'}`);
+              for (const s of j.steps || []) {
+                if (['failure', 'cancelled', 'timed_out'].includes(s.conclusion)) {
+                  lines.push(`    failed step: ${s.name} (${s.conclusion})`);
+                }
+              }
+            }
+
+            lines.push('');
+            lines.push('Artifacts:');
+            if (arts.data.artifacts.length === 0) {
+              lines.push('(no artifacts)');
+            } else {
+              for (const a of arts.data.artifacts) {
+                const mb = (a.size_in_bytes / 1024 / 1024).toFixed(2);
+                lines.push(`- ${a.name}: ${mb} MB, id=${a.id}, expires=${a.expires_at}`);
+                lines.push(`  gh run download ${r.id} -n ${a.name}`);
+                lines.push(`  api: ${a.archive_download_url}`);
+              }
+            }
+
+            lines.push('');
+            lines.push('Logs:');
+            lines.push(`  gh run view ${r.id} --log`);
+            lines.push(`  api: https://api.github.com/repos/${r.repository.full_name}/actions/runs/${r.id}/logs (需 token)`);
+
+            const completed = jobs.data.jobs.filter(j => j.status === 'completed');
+            const bad = completed.some(j =>
+              ['failure', 'cancelled', 'timed_out'].includes(j.conclusion)
+            );
+            const overall = bad ? 'failure' : 'success';
+
+            core.setOutput('body', lines.join('\n'));
+            core.setOutput('overall', overall);
+            core.setOutput('artifact_count', arts.data.artifacts.length);
+
+      - name: 下载全部 artifacts
+        if: steps.summary.outputs.artifact_count > 0
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: false
+
+      - name: 打包 artifacts
+        id: pack
+        if: always()
+        run: |
+          if [ -d artifacts ] && [ -n "$(ls -A artifacts)" ]; then
+            zip -r artifacts.zip artifacts
+            SIZE=$(stat -c%s artifacts.zip)
+            echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          else
+            echo "size=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 发邮件（带 artifacts.zip 附件）
+        if: steps.pack.outputs.size > 0 && steps.pack.outputs.size < 10485760
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ vars.SMTP_SERVER || 'smtp.gmail.com' }}
+          server_port: 465
+          secure: true
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: "[${{ github.repository }}] ${{ github.workflow }} #${{ github.run_number }} - ${{ steps.summary.outputs.overall }}"
+          to: wveq1680@agent.qq.com
+          from: ${{ secrets.SMTP_USERNAME }}
+          body: ${{ steps.summary.outputs.body }}
+          attachments: artifacts.zip
+
+      - name: 发邮件（不带附件）
+        if: steps.pack.outputs.size == 0 || steps.pack.outputs.size >= 10485760
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ vars.SMTP_SERVER || 'smtp.gmail.com' }}
+          server_port: 465
+          secure: true
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: "[${{ github.repository }}] ${{ github.workflow }} #${{ github.run_number }} - ${{ steps.summary.outputs.overall }}"
+          to: wveq1680@agent.qq.com
+          from: ${{ secrets.SMTP_USERNAME }}
+          body: ${{ steps.summary.outputs.body }}
