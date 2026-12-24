@@ -27,6 +27,8 @@ final class PXVRProxyServer {
     private let queue = DispatchQueue(label: "pxvr.proxy")
     /// 供 MITM 代理查询路由
     let router = PXVRRouter()
+    /// 最近一次主文档对应的真实 URL（无 Referer 时，用来解析页面 JS 发出的本地相对跳转）
+    private var lastDocumentTarget: URL?
 
     /// 用 /xc 下发的配置重建路由表
     func loadConfig(_ config: [String: Any]) {
@@ -132,12 +134,6 @@ final class PXVRProxyServer {
         let method = String(parts[0])
         let rawPath = String(parts[1])
 
-        // 从路径里解出真实 URL
-        guard let target = Self.decodeTarget(rawPath) else {
-            respond(conn, status: 400, reason: "Bad Request", mime: "text/plain", body: Data("bad target".utf8))
-            return
-        }
-
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
             if let idx = line.firstIndex(of: ":") {
@@ -147,6 +143,28 @@ final class PXVRProxyServer {
             }
         }
         headers["Host"] = nil
+
+        // 正常路径是 /p?u=<真实URL>。但页面里的 JS 会用 location.href = '/login.php?return_to=...'
+        // 直接跳到本地代理根路径，这里按 Referer / 最近主文档还原成真实站点 URL。
+        let target: URL
+        if let decoded = Self.decodeTarget(rawPath) {
+            target = Self.normalizeNestedProxyURL(decoded)
+        } else if let resolved = Self.resolveLocalNavigation(rawPath: rawPath,
+                                                             headers: headers,
+                                                             lastDocument: lastDocumentTarget) {
+            target = resolved
+        } else {
+            PXVRLogger.warning("[proxy] bad target \(rawPath.prefix(90)) referer=\((headers["Referer"] ?? "-").prefix(60))")
+            respond(conn, status: 400, reason: "Bad Request", mime: "text/plain", body: Data("bad target".utf8))
+            return
+        }
+
+        // 记录主文档真实地址（HTML 导航），供后续无 Referer 的本地相对跳转兜底
+        let isDocument = (headers["Sec-Fetch-Dest"] == "document")
+            || (headers["Accept"]?.lowercased().contains("text/html") ?? false)
+        if isDocument, method == "GET" || method == "HEAD" {
+            lastDocumentTarget = target
+        }
 
         // 原版对 favicon 也直接返回空 200
         if target.path == "/favicon.ico" {
@@ -580,6 +598,71 @@ final class PXVRProxyServer {
               !value.isEmpty
         else { return nil }
         return URL(string: value)
+    }
+
+    /// 代理 URL（http://127.0.0.1:port/p?u=...）→ 真实 URL
+    private static func decodeProxyURL(_ url: URL) -> URL? {
+        guard url.path == "/p",
+              url.host == "127.0.0.1" || url.host == "localhost",
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let value = comps.queryItems?.first(where: { $0.name == "u" })?.value,
+              !value.isEmpty
+        else { return nil }
+        return URL(string: value)
+    }
+
+    /// 页面 JS 会把 location.pathname 当作站内路径，拼出
+    /// return_to=%2Fp%3Fu%3Dhttps%253A... 这种嵌套代理路径。
+    /// 发给真实站点前把 query 里包裹的 /p?u=... 还原成真实 URL。
+    private static func normalizeNestedProxyURL(_ url: URL) -> URL {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = comps.queryItems, !items.isEmpty else { return url }
+        var changed = false
+        let mapped = items.map { item -> URLQueryItem in
+            guard let raw = item.value, !raw.isEmpty else { return item }
+            if let inner = decodeNestedProxyReference(raw) {
+                changed = true
+                return URLQueryItem(name: item.name, value: inner.absoluteString)
+            }
+            if let unescaped = raw.removingPercentEncoding, unescaped != raw,
+               let inner = decodeNestedProxyReference(unescaped) {
+                changed = true
+                return URLQueryItem(name: item.name, value: inner.absoluteString)
+            }
+            return item
+        }
+        guard changed else { return url }
+        comps.queryItems = mapped
+        return comps.url ?? url
+    }
+
+    private static func decodeNestedProxyReference(_ value: String) -> URL? {
+        if value.hasPrefix("/p?"), let u = decodeTarget(value) {
+            return u
+        }
+        if let u = URL(string: value), u.path == "/p", let real = decodeProxyURL(u) {
+            return real
+        }
+        return nil
+    }
+
+    /// 解析页面 JS 触发的本地相对跳转（/login.php?return_to=...）：
+    /// 先按 Referer / Origin 的代理 URL 还原出当前真实站点，再无 Referer 时用最近主文档兜底。
+    private static func resolveLocalNavigation(rawPath: String,
+                                               headers: [String: String],
+                                               lastDocument: URL?) -> URL? {
+        guard rawPath.hasPrefix("/") else { return nil }
+        var base: URL?
+        for key in ["Referer", "Origin"] {
+            if let raw = headers[key], let u = URL(string: raw), let real = decodeProxyURL(u) {
+                base = real
+                break
+            }
+        }
+        if base == nil { base = lastDocument }
+        guard let base = base,
+              let resolved = URL(string: rawPath, relativeTo: base)?.absoluteURL else { return nil }
+        return normalizeNestedProxyURL(resolved)
     }
 
     /// 把页面里的链接改写成本地代理路径
