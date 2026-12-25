@@ -70,7 +70,8 @@ final class WebController: NSObject, ObservableObject {
     let bridge = PXVRWebBridge()
     private(set) var webView: WKWebView!
 
-    private let maxLogs = 120
+    /// 日志缓冲：120 行会被并行竞速日志秒灌满，导致真正要看的页面阶段全丢，放宽到 2000
+    private let maxLogs = 2000
     /// 自增序号，保证每行 id 稳定（原来用 offset，裁剪缓冲区后会错位导致崩溃）
     private var logSeq = 0
 
@@ -678,6 +679,21 @@ extension WebController: WKNavigationDelegate {
         syncState()
         append("[web] 完成 \(webView.url?.absoluteString ?? "?")")
         bridge.push("route", ["url": webView.url?.absoluteString ?? ""])
+
+        // 白屏排查：记录 DOM 状态（白屏时 text=0，能区分「页面没渲染」还是「脚本崩了」）
+        webView.evaluateJavaScript("""
+            JSON.stringify({
+              href: location.href,
+              title: document.title,
+              ready: document.readyState,
+              text: ((document.body && document.body.innerText) || '').length,
+              html: ((document.documentElement && document.documentElement.innerHTML) || '').length
+            })
+            """) { [weak self] r, _ in
+            if let s = r as? String {
+                DispatchQueue.main.async { self?.append("[web] 页面状态 \(s)") }
+            }
+        }
 
         // 记录浏览历史（对应原版 ObjectBox 的 History）
         let real = lastRequested

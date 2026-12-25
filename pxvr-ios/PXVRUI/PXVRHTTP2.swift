@@ -119,11 +119,7 @@ final class PXVRConnectTunnel {
         while startState == .starting && condition.wait(until: deadline) {}
         let ok = (startState == .ready)
         if !ok { startState = .failed }
-        let p = _port
         condition.unlock()
-        if ok {
-            PXVRLogger.info("[h2] 隧道 127.0.0.1:\(p) → \(upstreamHost):\(upstreamPort)")
-        }
     }
 
     private func handleClient(_ conn: NWConnection) {
@@ -158,9 +154,6 @@ final class PXVRConnectTunnel {
                         completion: .contentProcessed { _ in client.cancel() })
             return
         }
-        let hostPort = parts[1]
-        let host = hostPort.split(separator: ":").first.map(String.init) ?? hostPort
-
         guard let upPort = NWEndpoint.Port(rawValue: upstreamPort) else {
             client.send(content: Data("HTTP/1.1 502 Bad Gateway\r\n\r\n".utf8),
                         completion: .contentProcessed { _ in client.cancel() })
@@ -174,7 +167,6 @@ final class PXVRConnectTunnel {
             switch state {
             case .ready:
                 settled = true
-                PXVRLogger.info("[h2] CONNECT \(host) → \(self.upstreamHost):\(self.upstreamPort)")
                 client.send(content: Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8),
                             completion: .contentProcessed { _ in
                     if !leftover.isEmpty {

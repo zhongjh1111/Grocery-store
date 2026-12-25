@@ -134,6 +134,15 @@ final class PXVRProxyServer {
         let method = String(parts[0])
         let rawPath = String(parts[1])
 
+        // 页面 JS 报错回传（proxyShim 的 window.onerror / unhandledrejection）
+        if rawPath.hasPrefix("/__pxvr_log") {
+            let msg = String(decoding: body.prefix(1500), as: UTF8.self)
+                .replacingOccurrences(of: "\n", with: " ")
+            if !msg.isEmpty { PXVRLogger.info("[js] \(msg)") }
+            respond(conn, status: 204, reason: "No Content", mime: "text/plain", body: Data())
+            return
+        }
+
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
             if let idx = line.firstIndex(of: ":") {
@@ -179,11 +188,8 @@ final class PXVRProxyServer {
             return
         }
 
-        PXVRLogger.info("[proxy] \(method) \(target.absoluteString.prefix(120))")
-
         // 回退链：主路由 → ralt → #ht
         let chain = router.chain(for: target.host ?? "")
-        PXVRLogger.info("[proxy] 路由链 \(chain.map(\.address).joined(separator: " → "))")
         fetch(conn: conn, target: target, method: method, body: body,
               clientHeaders: headers, routes: chain)
     }
@@ -262,6 +268,13 @@ final class PXVRProxyServer {
             }
 
             PXVRLogger.info("[proxy] ← \(resp.status)  \(resp.body.count) 字节  \(host)\(path.prefix(30))  \(totalMs)ms  胜出 \(win.route.address)")
+
+            // 4xx/5xx 打响应体摘要，便于分辨「站点真实 404」还是「节点/网关错误页」
+            if resp.status >= 400 {
+                let preview = String(decoding: resp.body.prefix(400), as: UTF8.self)
+                    .replacingOccurrences(of: "\n", with: " ")
+                PXVRLogger.warning("[proxy] 错误体 \(host)\(path.prefix(40)) [\(resp.status)] \(preview)")
+            }
 
             let loc = resp.headers["location"] ?? ""
             // 真正的跳转（如 /login.php → /login）原样交给 WebView，
@@ -368,7 +381,7 @@ final class PXVRProxyServer {
             let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
             let cancelled = Task.isCancelled || (error as? URLError)?.code == .cancelled
             if cancelled {
-                PXVRLogger.info("[proxy] 取消 \(route.address) \(host)\(path.prefix(24)) \(ms)ms")
+                // 并行竞速时其余节点必然被取消，不再逐条打日志（否则一次请求刷 7-8 行）
                 return RouteAttempt(route: route, response: nil, ms: ms, failed: true, detail: "已取消")
             }
             router.markFailed(route.address)
@@ -476,6 +489,32 @@ final class PXVRProxyServer {
     static let proxyShimJS = #"""
     (function(){
       if (window.__PXVR_SHIM__) return; window.__PXVR_SHIM__ = 1;
+      function report(kind, msg){
+        try{
+          var s = '[' + kind + '] ' + String(msg).slice(0, 600);
+          if (navigator.sendBeacon) {
+            navigator.sendBeacon('/__pxvr_log', new Blob([s], {type:'text/plain'}));
+          }
+        }catch(e){}
+      }
+      window.addEventListener('error', function(e){
+        try{
+          if (e && e.message) {
+            report('error', e.message + ' @ ' + (e.filename || '') + ':' + (e.lineno || 0) + ':' + (e.colno || 0));
+          } else if (e && e.target && e.target !== window) {
+            var t = e.target;
+            if (t.tagName === 'SCRIPT' || t.tagName === 'LINK') {
+              report('resource', t.tagName + ' ' + String(t.src || t.href || ''));
+            }
+          }
+        }catch(_){}
+      }, true);
+      window.addEventListener('unhandledrejection', function(e){
+        try{
+          var r = e && e.reason;
+          report('reject', (r && (r.stack || r.message)) || String(r));
+        }catch(_){}
+      });
       var BASE = window.__PXVR_BASE__ || location.origin;
       function map(u){
         try{
@@ -741,6 +780,11 @@ final class PXVRProxyServer {
             || lower.hasPrefix("/p?u=") { return nil }
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
             return proxyPath(v)
+        }
+        // 协议相对 URL（//www.googletagmanager.com/gtm.js）：按当前站点协议补全。
+        // 旧逻辑当站内路径拼成 https://accounts.pixiv.net//www.xxx → 404，GTM/外链脚本全挂。
+        if v.hasPrefix("//") {
+            return proxyPath("\(base.scheme ?? "https"):\(v)")
         }
         if v.hasPrefix("/") {
             let origin = "\(base.scheme ?? "https")://\(base.host ?? "")"
