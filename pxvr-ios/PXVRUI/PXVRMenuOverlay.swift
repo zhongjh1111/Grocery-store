@@ -38,6 +38,8 @@ struct PXVRMenuOverlay: View {
     @Binding var desktopMode: Bool
     @Binding var dataSync: Bool
     @Binding var restoreLast: Bool
+    /// 界面风格热开关：切到 iOS 原生壳（实验）
+    @Binding var iosUI: Bool
     let onMITM: () -> Void
     let onBlockSettings: () -> Void
     let onMoreOptions: () -> Void
@@ -122,6 +124,7 @@ struct PXVRMenuOverlay: View {
             checkRow("桌面版页面", $desktopMode)
             checkRow("启用数据同步", $dataSync)
             checkRow("启动时恢复上次浏览页面", $restoreLast)
+            checkRow("iOS 原生界面（实验）", $iosUI)
             plainRow("连接方式", onMITM)
             plainRow("屏蔽设置…", onBlockSettings)
             arrowRow("更多选项..", onMoreOptions)

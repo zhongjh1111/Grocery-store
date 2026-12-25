@@ -295,10 +295,13 @@ final class PXVRProxyServer {
                 if var text = String(data: payload, encoding: .utf8) {
                     // ① 图片域名改写（i.pximg.net → i-cf.pximg.net 等）
                     text = self.router.rewriteHosts(text)
-                    // ② 代理补丁：真实基址 + fetch/XHR 拦截（必须在页面脚本之前）
+                    // ② 代理补丁：真实基址 + 屏蔽标签 + 夜间样式 + fetch/XHR 拦截（必须在页面脚本之前）
                     if mime.contains("html") {
                         let base = "\(target.scheme ?? "https")://\(target.host ?? "")"
-                        let head = "<script>window.__PXVR_BASE__=\"\(base)\";</script><script>\(Self.proxyShimJS)</script>"
+                        let tags = Self.blockTagsJS()
+                        let night = UserDefaults.standard.bool(forKey: "pxvr.nightMode")
+                            ? "<style id=\"__pxvr_night_css\">\(WebController.nightCSS)</style>" : ""
+                        let head = "<script>window.__PXVR_BASE__=\"\(base)\";\(tags)</script>\(night)<script>\(Self.proxyShimJS)</script>"
                         if let r = text.range(of: "<head>", options: .caseInsensitive) {
                             text.insert(contentsOf: head, at: r.upperBound)
                         } else {
@@ -588,8 +591,48 @@ final class PXVRProxyServer {
           attributeFilter:['src','href','srcset','poster']
         });
       }catch(e){}
+
+      // 「屏蔽设置…」里的标签：隐藏含屏蔽词的插画卡片
+      var BT = window.__PXVR_BLOCK_TAGS__ || [];
+      function hideBlocked(){
+        if (!BT.length) return;
+        try{
+          document.querySelectorAll('a[href*="/artworks/"]').forEach(function(a){
+            var card = a.closest('li,article,figure') || a.parentElement;
+            if (!card || card.getAttribute('data-pxvr-blocked')) return;
+            var txt = card.textContent || '';
+            for (var i = 0; i < BT.length; i++) {
+              var t = BT[i];
+              if (t && txt.indexOf(t) >= 0) {
+                card.style.display = 'none';
+                card.setAttribute('data-pxvr-blocked', '1');
+                break;
+              }
+            }
+          });
+        }catch(e){}
+      }
+      document.addEventListener('DOMContentLoaded', hideBlocked);
+      window.addEventListener('load', hideBlocked);
+      if (BT.length) { setInterval(hideBlocked, 1500); }
     })();
     """#
+
+    /// 屏蔽标签（屏蔽设置…）：以 JSON 数组注入页面，由 proxyShimJS 隐藏命中卡片
+    private static func blockTagsJS() -> String {
+        let raw: String = DataManager.shared.getSetting("blockTags", defaultValue: "")
+        let tags = raw
+            .split(whereSeparator: { $0 == "\n" || $0 == "\r" || $0 == "," })
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !tags.isEmpty else { return "" }
+        let capped = Array(tags.prefix(200))
+        guard let data = try? JSONSerialization.data(withJSONObject: capped),
+              let json = String(data: data, encoding: .utf8) else { return "" }
+        // 防 </script> 截断
+        let safe = json.replacingOccurrences(of: "</", with: "<\\/")
+        return "window.__PXVR_BLOCK_TAGS__=\(safe);"
+    }
 
     /// 只透传对浏览器有意义的头；Set-Cookie 需要改写
     private static func forwardableHeaders(_ src: [String: String]) -> [String: String] {

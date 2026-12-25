@@ -16,11 +16,13 @@ import UIKit
 
 struct WebViewContainer: UIViewRepresentable {
     let controller: WebController
+    /// 下拉刷新菊花颜色：经典壳是蓝底白菊花，iOS 壳用系统灰
+    var refreshTint: UIColor = .white
 
     func makeUIView(context: Context) -> WKWebView {
         let wv = controller.webView!
         let refresh = UIRefreshControl()
-        refresh.tintColor = .white
+        refresh.tintColor = refreshTint
         refresh.addTarget(context.coordinator,
                           action: #selector(Coordinator.onRefresh),
                           for: .valueChanged)
@@ -81,6 +83,28 @@ enum PXVRSheet: Identifiable {
 struct RootView: View {
 
     @StateObject private var controller = WebController()
+    @AppStorage("pxvr.ui.style") private var uiStyle = PXVRUIStyle.classic.rawValue
+
+    var body: some View {
+        Group {
+            if uiStyle == PXVRUIStyle.ios.rawValue {
+                PXVRIOSRootView(controller: controller)
+            } else {
+                PXVRClassicRootView(controller: controller)
+            }
+        }
+        .onAppear {
+            PXVRProxyServer.shared.start()
+            // 壳切换（热开关）不影响已启动的会话，只首次握手
+            controller.bootstrapOnce()
+        }
+    }
+}
+
+struct PXVRClassicRootView: View {
+
+    @ObservedObject var controller: WebController
+    @AppStorage("pxvr.ui.style") private var uiStyle = PXVRUIStyle.classic.rawValue
 
     @State private var address = "https://www.pixiv.net"
     @State private var menuLevel: PXVRMenuOverlay.Level?
@@ -88,10 +112,6 @@ struct RootView: View {
     @State private var activeSheet: PXVRSheet?
     @State private var hasShownNotices = false
     @State private var showDevicePrompt = false
-    @State private var nightMode = false
-    @State private var desktopMode = false
-    @State private var dataSync = true
-    @State private var restoreLast = false
 
     /// 原版 colorPrimary
     private let barBlue = Color(hex: 0x0096FA)
@@ -176,11 +196,6 @@ struct RootView: View {
                  ? "在线设备数已达上限，请前往会员页下线一台旧设备后，再手动启用本机。"
                  : "请前往会员页手动启用当前设备。")
         }
-        .onAppear {
-            PXVRProxyServer.shared.start()
-            // 先握手拿配置（路由表靠它），再打开页面
-            controller.connect(server: "", thenLoad: address)
-        }
     }
 
     // MARK: 工具栏
@@ -227,10 +242,14 @@ struct RootView: View {
             onMember: { closeMenu(); activeSheet = .member },
             onFeedback: { closeMenu() },
             onQuit: { closeMenu(); quitApp() },
-            nightMode: $nightMode,
-            desktopMode: $desktopMode,
-            dataSync: $dataSync,
-            restoreLast: $restoreLast,
+            nightMode: Binding(get: { controller.nightMode }, set: { controller.nightMode = $0 }),
+            desktopMode: Binding(get: { controller.desktopMode }, set: { controller.desktopMode = $0 }),
+            dataSync: Binding(get: { controller.dataSync }, set: { controller.dataSync = $0 }),
+            restoreLast: Binding(get: { controller.restoreLast }, set: { controller.restoreLast = $0 }),
+            iosUI: Binding(
+                get: { uiStyle == PXVRUIStyle.ios.rawValue },
+                set: { uiStyle = $0 ? PXVRUIStyle.ios.rawValue : PXVRUIStyle.classic.rawValue }
+            ),
             onMITM: { closeMenu(); activeSheet = .mitm },
             onBlockSettings: { closeMenu(); activeSheet = .page(.block) },
             onMoreOptions: { closeMenu() },

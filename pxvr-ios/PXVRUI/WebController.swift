@@ -52,6 +52,35 @@ final class WebController: NSObject, ObservableObject {
     /// 购买记录（/pm）
     @Published var purchases: [[String: Any]] = []
 
+    // MARK: - 界面 / 浏览偏好（持久化，两套 UI 壳共用）
+
+    /// 夜间模式：原生壳切深色 + 网页注入夜间 CSS 滤镜
+    @Published var nightMode: Bool = UserDefaults.standard.bool(forKey: "pxvr.nightMode") {
+        didSet {
+            UserDefaults.standard.set(nightMode, forKey: "pxvr.nightMode")
+            applyAppearance()
+        }
+    }
+    /// 桌面版页面：桌面 Safari UA
+    @Published var desktopMode: Bool = UserDefaults.standard.bool(forKey: "pxvr.desktopMode") {
+        didSet {
+            guard oldValue != desktopMode else { return }
+            UserDefaults.standard.set(desktopMode, forKey: "pxvr.desktopMode")
+            applyDesktopMode(reload: true)
+        }
+    }
+    /// 启动时恢复上次浏览页面
+    @Published var restoreLast: Bool = UserDefaults.standard.bool(forKey: "pxvr.restoreLast") {
+        didSet { UserDefaults.standard.set(restoreLast, forKey: "pxvr.restoreLast") }
+    }
+    /// 启用数据同步（本地开关，持久化；当前版本无云端同步）
+    @Published var dataSync: Bool = {
+        let d = UserDefaults.standard
+        return d.object(forKey: "pxvr.dataSync") == nil ? true : d.bool(forKey: "pxvr.dataSync")
+    }() {
+        didSet { UserDefaults.standard.set(dataSync, forKey: "pxvr.dataSync") }
+    }
+
     /// 登录状态持久化（原版也存在本地，重启后仍是已登录）
     @Published var isLoggedIn: Bool = UserDefaults.standard.bool(forKey: "pxvr.loggedIn") {
         didSet { UserDefaults.standard.set(isLoggedIn, forKey: "pxvr.loggedIn") }
@@ -74,6 +103,8 @@ final class WebController: NSObject, ObservableObject {
     private let maxLogs = 2000
     /// 自增序号，保证每行 id 稳定（原来用 offset，裁剪缓冲区后会错位导致崩溃）
     private var logSeq = 0
+    /// 是否已完成首次握手/加载（两套 UI 壳切换时不重复握手）
+    private var didBootstrap = false
 
     struct LogLine: Identifiable {
         let id: Int
@@ -111,6 +142,7 @@ final class WebController: NSObject, ObservableObject {
         bridge.webView = wv
         bridge.delegate = self
         webView = wv
+        if desktopMode { wv.customUserAgent = Self.desktopUA }
 
         PXVRLogger.sink = { [weak self] line in
             DispatchQueue.main.async { self?.append(line) }
@@ -570,17 +602,72 @@ final class WebController: NSObject, ObservableObject {
         append("[login] 已退出登录")
     }
 
-    /// 桌面版 / 移动版切换
-    func toggleDesktopMode() {
-        let ua = webView.customUserAgent
-        if ua == nil || !ua!.contains("Macintosh") {
-            webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
-            append("[web] 已切换桌面版")
-        } else {
-            webView.customUserAgent = nil
-            append("[web] 已切换移动版")
+    // MARK: - 启动 / 外观
+
+    /// 首次启动加载：握手一次；开了「恢复上次浏览页面」就接着上次地址
+    func bootstrapOnce() {
+        guard !didBootstrap else { return }
+        didBootstrap = true
+        connect(server: "", thenLoad: startAddress())
+    }
+
+    func startAddress() -> String {
+        if restoreLast,
+           let last = UserDefaults.standard.string(forKey: "pxvr.lastURL"),
+           last.hasPrefix("http") {
+            return last
         }
-        webView.reload()
+        return "https://www.pixiv.net"
+    }
+
+    /// 当前页面的真实地址（webView.url 是 127.0.0.1 代理地址）
+    var currentRealURL: String {
+        if let u = webView?.url, let real = Self.realURLString(u) { return real }
+        return lastRequested.isEmpty ? "https://www.pixiv.net" : lastRequested
+    }
+
+    private static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+
+    /// 桌面版 / 移动版切换（供菜单直接调用；didSet 负责应用与重载）
+    func toggleDesktopMode() {
+        desktopMode.toggle()
+    }
+
+    private func applyDesktopMode(reload: Bool) {
+        guard webView != nil else { return }
+        webView.customUserAgent = desktopMode ? Self.desktopUA : nil
+        append(desktopMode ? "[web] 桌面版页面已开启" : "[web] 已切回移动版页面")
+        if reload { webView.reload() }
+    }
+
+    /// 网页夜间样式：用 CSS 滤镜把页面压暗，图片反相抵消只留暗色外壳
+    static let nightCSS = "html{background:#121212 !important;filter:invert(.92) hue-rotate(180deg) !important}img,video,canvas,picture,svg,[style*='background-image']{filter:invert(1) hue-rotate(180deg) !important}"
+
+    /// 把夜间样式同步到当前页面（首屏由代理在 HTML 里预注入，避免闪白）
+    func applyAppearance() {
+        guard webView != nil else { return }
+        let css = nightMode ? Self.nightCSS : ""
+        let literal = Self.jsStringLiteral(css)
+        let js = "(function(){var id='__pxvr_night_css';var s=document.getElementById(id);if(!s){s=document.createElement('style');s.id=id;(document.head||document.documentElement).appendChild(s);}s.textContent=\(literal);})()"
+        webView.evaluateJavaScript(js)
+    }
+
+    private static func jsStringLiteral(_ s: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [s]),
+              let arr = String(data: data, encoding: .utf8),
+              arr.hasPrefix("["), arr.hasSuffix("]") else { return "\"\"" }
+        return String(arr.dropFirst().dropLast())
+    }
+
+    /// 从代理 URL (/p?u=...) 还原真实地址；非代理地址原样返回
+    private static func realURLString(_ url: URL) -> String? {
+        if url.host == "127.0.0.1" || url.host == "localhost" {
+            guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  let v = comps.queryItems?.first(where: { $0.name == "u" })?.value,
+                  v.hasPrefix("http") else { return nil }
+            return v
+        }
+        return url.absoluteString.hasPrefix("http") ? url.absoluteString : nil
     }
 
     func goBack() { if webView.canGoBack { webView.goBack() } }
@@ -679,6 +766,12 @@ extension WebController: WKNavigationDelegate {
         syncState()
         append("[web] 完成 \(webView.url?.absoluteString ?? "?")")
         bridge.push("route", ["url": webView.url?.absoluteString ?? ""])
+
+        // 记录真实地址（恢复上次页面用），并同步夜间样式
+        if let u = webView.url, let real = Self.realURLString(u) {
+            UserDefaults.standard.set(real, forKey: "pxvr.lastURL")
+        }
+        applyAppearance()
 
         // 白屏排查：记录 DOM 状态（白屏时 text=0，能区分「页面没渲染」还是「脚本崩了」）
         webView.evaluateJavaScript("""
