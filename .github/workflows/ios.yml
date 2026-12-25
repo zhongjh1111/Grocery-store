@@ -327,9 +327,9 @@ jobs:
         if: steps.pack.outputs.size > 0 && steps.pack.outputs.size < 10485760
         uses: dawidd6/action-send-mail@v3
         with:
-          server_address: smtp-mail.outlook.com
-          server_port: 587
-          secure: false
+          server_address: ${{ vars.SMTP_SERVER || 'smtp-mail.outlook.com' }}
+          server_port: ${{ vars.SMTP_PORT || 587 }}
+          secure: ${{ vars.SMTP_SECURE == 'true' }}
           username: ${{ secrets.SMTP_USERNAME }}
           password: ${{ secrets.SMTP_PASSWORD }}
           subject: "[${{ github.repository }}] ${{ github.workflow }} #${{ github.run_number }} - ${{ steps.summary.outputs.overall }}"
@@ -342,9 +342,9 @@ jobs:
         if: steps.pack.outputs.size == 0 || steps.pack.outputs.size >= 10485760
         uses: dawidd6/action-send-mail@v3
         with:
-          server_address: smtp-mail.outlook.com
-          server_port: 587
-          secure: false
+          server_address: ${{ vars.SMTP_SERVER || 'smtp-mail.outlook.com' }}
+          server_port: ${{ vars.SMTP_PORT || 587 }}
+          secure: ${{ vars.SMTP_SECURE == 'true' }}
           username: ${{ secrets.SMTP_USERNAME }}
           password: ${{ secrets.SMTP_PASSWORD }}
           subject: "[${{ github.repository }}] ${{ github.workflow }} #${{ github.run_number }} - ${{ steps.summary.outputs.overall }}"
